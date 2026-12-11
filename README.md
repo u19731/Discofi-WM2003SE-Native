@@ -31,6 +31,10 @@ Install the native C++ tools first, then install the Smartphone SDK so that its 
 
 The MSI supplies the Smartphone platform headers, libraries, and device tools; it is **not** a compiler. eMbedded Visual C++ 4.0 supplies the native compiler/linker. Use Microsoft installation media or a trusted copy you are licensed to use. This repository does not redistribute either installer or any product key.
 
+## Build with GitHub Actions
+
+The `Build native Windows Mobile app` workflow installs the Smartphone SDK, verifies the eVC++ 4 installer signature, and builds the ARMV4 executable on a Windows runner. After a successful run, download `Discofi.exe` from the workflow run's **Artifacts** section. A tagged push publishes a release automatically; a manual run can optionally specify a release tag. The build stops if the archived eVC++ installer does not pass Microsoft Authenticode verification.
+
 ## Build on Windows XP
 
 1. Install eMbedded Visual C++ 4.0 and verify that the ARMV4 compiler (`clarm.exe`) is installed.
