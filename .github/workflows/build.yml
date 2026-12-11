@@ -136,10 +136,7 @@ jobs:
             throw "Could not extract the eVC++ Standard SDK MSI (exit code $($process.ExitCode))."
           }
 
-          $toolRoot = Split-Path $compiler.DirectoryName -Parent
           $toolBin = $compiler.DirectoryName
-          $evcInclude = Join-Path $toolRoot "INCLUDE\ARMV4"
-          $evcLib = Join-Path $toolRoot "LIB\ARMV4"
           $standardRoot = Join-Path $sdkExtract "STANDARDSDK"
           $standardInclude = Join-Path $standardRoot "Include\Armv4"
           $standardLib = Join-Path $standardRoot "Lib\Armv4"
@@ -154,7 +151,7 @@ jobs:
           $smartphoneInclude = Join-Path $smartphoneSdk "Include\ARMV4"
           $smartphoneLib = Join-Path $smartphoneSdk "Lib\ARMV4"
           foreach ($path in @(
-            $toolBin, $evcInclude, $evcLib,
+            $toolBin,
             $standardInclude, $standardLib,
             $smartphoneInclude, $smartphoneLib
           )) {
@@ -165,14 +162,14 @@ jobs:
 
           "compiler=$($compiler.FullName)" >> $env:GITHUB_OUTPUT
           "tool_bin=$toolBin" >> $env:GITHUB_OUTPUT
-          "include=$evcInclude;$standardInclude;$smartphoneInclude" >> $env:GITHUB_OUTPUT
-          "lib=$evcLib;$standardLib;$smartphoneLib" >> $env:GITHUB_OUTPUT
+          "include=$standardInclude;$smartphoneInclude" >> $env:GITHUB_OUTPUT
+          "lib=$standardLib;$smartphoneLib" >> $env:GITHUB_OUTPUT
           Write-Host "ARMV4 compiler: $($compiler.FullName)"
-          Write-Host "SDK headers: $evcInclude; $standardInclude; $smartphoneInclude"
-          Write-Host "SDK libraries: $evcLib; $standardLib; $smartphoneLib"
+          Write-Host "SDK headers: $standardInclude; $smartphoneInclude"
+          Write-Host "SDK libraries: $standardLib; $smartphoneLib"
 
       - name: Cache verified eVC++ 4 media
-        if: inputs.evc4_media_url == '' && steps.toolchain.outputs.media_verified == 'true' && steps.evc4-cache.outputs.cache-hit != 'true'
+        if: always() && inputs.evc4_media_url == '' && steps.toolchain.outputs.media_verified == 'true' && steps.evc4-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/eVC4.exe
