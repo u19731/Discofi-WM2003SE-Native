@@ -41,24 +41,24 @@ private:
     static void Utf8(std::string& out, unsigned long cp)
     {
         if (cp <= 0x7f)
-            out.push_back((char)cp);
+            out += (char)cp;
         else if (cp <= 0x7ff)
         {
-            out.push_back((char)(0xc0 | (cp >> 6)));
-            out.push_back((char)(0x80 | (cp & 0x3f)));
+            out += (char)(0xc0 | (cp >> 6));
+            out += (char)(0x80 | (cp & 0x3f));
         }
         else if (cp <= 0xffff)
         {
-            out.push_back((char)(0xe0 | (cp >> 12)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
-            out.push_back((char)(0x80 | (cp & 0x3f)));
+            out += (char)(0xe0 | (cp >> 12));
+            out += (char)(0x80 | ((cp >> 6) & 0x3f));
+            out += (char)(0x80 | (cp & 0x3f));
         }
         else
         {
-            out.push_back((char)(0xf0 | (cp >> 18)));
-            out.push_back((char)(0x80 | ((cp >> 12) & 0x3f)));
-            out.push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
-            out.push_back((char)(0x80 | (cp & 0x3f)));
+            out += (char)(0xf0 | (cp >> 18));
+            out += (char)(0x80 | ((cp >> 12) & 0x3f));
+            out += (char)(0x80 | ((cp >> 6) & 0x3f));
+            out += (char)(0x80 | (cp & 0x3f));
         }
     }
 
@@ -92,7 +92,7 @@ private:
                 throw std::string("Control character in JSON string.");
             if (c != '\\')
             {
-                out.push_back((char)c);
+                out += (char)c;
                 continue;
             }
             if (at_ >= text_.size())
@@ -100,14 +100,14 @@ private:
             char escaped = text_[at_++];
             switch (escaped)
             {
-            case '"': out.push_back('"'); break;
-            case '\\': out.push_back('\\'); break;
-            case '/': out.push_back('/'); break;
-            case 'b': out.push_back('\b'); break;
-            case 'f': out.push_back('\f'); break;
-            case 'n': out.push_back('\n'); break;
-            case 'r': out.push_back('\r'); break;
-            case 't': out.push_back('\t'); break;
+            case '"': out += '"'; break;
+            case '\\': out += '\\'; break;
+            case '/': out += '/'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'n': out += '\n'; break;
+            case 'r': out += '\r'; break;
+            case 't': out += '\t'; break;
             case 'u':
             {
                 unsigned long cp = Hex4();
@@ -298,12 +298,12 @@ std::string JsonValue::StringifyString(const std::string& text)
             {
                 static const char hex[] = "0123456789abcdef";
                 out += "\\u00";
-                out.push_back(hex[(c >> 4) & 0xf]);
-                out.push_back(hex[c & 0xf]);
+                out += hex[(c >> 4) & 0xf];
+                out += hex[c & 0xf];
             }
-            else out.push_back((char)c);
+            else out += (char)c;
         }
     }
-    out.push_back('"');
+    out += '"';
     return out;
 }
