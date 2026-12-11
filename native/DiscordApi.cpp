@@ -1,0 +1,224 @@
+#include "DiscordApi.hpp"
+
+#include <winsock2.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static std::string Lower(const std::string& value)
+{
+    std::string result(value);
+    for (size_t i = 0; i < result.size(); ++i)
+        if (result[i] >= 'A' && result[i] <= 'Z')
+            result[i] = (char)(result[i] - 'A' + 'a');
+    return result;
+}
+
+static int FindHeaderEnd(const std::string& value)
+{
+    size_t position = value.find("\r\n\r\n");
+    return position == std::string::npos ? -1 : (int)position;
+}
+
+static std::string DecodeChunked(const std::string& input)
+{
+    std::string output;
+    size_t at = 0;
+    for (;;)
+    {
+        size_t end = input.find("\r\n", at);
+        if (end == std::string::npos)
+            throw std::string("Invalid chunked response from proxy.");
+        std::string number = input.substr(at, end - at);
+        size_t extension = number.find(';');
+        if (extension != std::string::npos) number.resize(extension);
+        unsigned long size = 0;
+        if (number.empty()) throw std::string("Invalid chunk size from proxy.");
+        for (size_t i = 0; i < number.size(); ++i)
+        {
+            char c = number[i];
+            unsigned int digit;
+            if (c >= '0' && c <= '9') digit = c - '0';
+            else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
+            else throw std::string("Invalid chunk size from proxy.");
+            if (size > 0x0fffffffUL)
+                throw std::string("Chunked response is too large.");
+            size = size * 16 + digit;
+        }
+        at = end + 2;
+        if (size == 0) return output;
+        if ((size_t)size > input.size() - at || input.size() - at - size < 2)
+            throw std::string("Truncated chunked response from proxy.");
+        output.append(input, at, size);
+        at += size;
+        if (input.compare(at, 2, "\r\n") != 0)
+            throw std::string("Invalid chunk terminator from proxy.");
+        at += 2;
+    }
+}
+
+DiscordApi::DiscordApi(const std::string& proxy, const std::string& token)
+    : proxy_(proxy.empty() ? "http://127.0.0.1:80" : proxy), token_(token)
+{
+    if (proxy_.compare(0, 7, "http://") != 0)
+        throw std::string("The local proxy URL must begin with http://.");
+    if (token_.find('\r') != std::string::npos ||
+        token_.find('\n') != std::string::npos)
+        throw std::string("The token must not contain line breaks.");
+}
+
+JsonValue DiscordApi::Get(const std::string& path)
+{
+    return Request("GET", path, 0);
+}
+
+JsonValue DiscordApi::Post(const std::string& path, const std::string& body)
+{
+    return Request("POST", path, &body);
+}
+
+JsonValue DiscordApi::Patch(const std::string& path, const std::string& body)
+{
+    return Request("PATCH", path, &body);
+}
+
+void DiscordApi::Delete(const std::string& path)
+{
+    Request("DELETE", path, 0);
+}
+
+JsonValue DiscordApi::Request(const char* method, const std::string& requestedPath,
+                              const std::string* jsonBody)
+{
+    std::string authority = proxy_.substr(7);
+    size_t slash = authority.find('/');
+    if (slash != std::string::npos) authority.resize(slash);
+    if (authority.empty()) throw std::string("The proxy URL has no host.");
+    size_t colon = authority.rfind(':');
+    std::string host = colon == std::string::npos ? authority : authority.substr(0, colon);
+    int port = 80;
+    if (colon != std::string::npos)
+    {
+        port = atoi(authority.substr(colon + 1).c_str());
+        if (port < 1 || port > 65535)
+            throw std::string("The proxy URL has an invalid port.");
+    }
+    if (host.empty()) throw std::string("The proxy URL has no host.");
+
+    std::string path = requestedPath;
+    if (path.empty() || path[0] != '/') path.insert(0, "/");
+    if (path.find("/api/v") == std::string::npos)
+        path.insert(0, "/api/v9");
+
+    std::string body = jsonBody == 0 ? "" : *jsonBody;
+    std::string request = std::string(method) + " " + path + " HTTP/1.1\r\n";
+    request += "Host: discord.com\r\n";
+    request += "Accept: application/json\r\n";
+    request += "User-Agent: Discofi-WM2003SE-Native/1.0\r\n";
+    request += "Connection: close\r\n";
+    if (!token_.empty()) request += "Authorization: " + token_ + "\r\n";
+    if (jsonBody != 0)
+    {
+        request += "Content-Type: application/json; charset=utf-8\r\n";
+        char length[32];
+        sprintf(length, "%u", (unsigned int)body.size());
+        request += "Content-Length: ";
+        request += length;
+        request += "\r\n";
+    }
+    request += "\r\n";
+    request += body;
+
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 0), &data) != 0)
+        throw std::string("Winsock could not be initialized.");
+
+    SOCKET socketHandle = INVALID_SOCKET;
+    std::string response;
+    try
+    {
+        hostent* resolved = gethostbyname(host.c_str());
+        if (resolved == 0 || resolved->h_addr_list == 0 || resolved->h_addr_list[0] == 0)
+            throw std::string("Could not resolve the proxy host.");
+
+        socketHandle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (socketHandle == INVALID_SOCKET)
+            throw std::string("Could not create a TCP socket.");
+
+        int timeout = 30000;
+        setsockopt(socketHandle, SOL_SOCKET, SO_RCVTIMEO,
+                   (const char*)&timeout, sizeof(timeout));
+        setsockopt(socketHandle, SOL_SOCKET, SO_SNDTIMEO,
+                   (const char*)&timeout, sizeof(timeout));
+
+        sockaddr_in address;
+        memset(&address, 0, sizeof(address));
+        address.sin_family = AF_INET;
+        address.sin_port = htons((u_short)port);
+        memcpy(&address.sin_addr, resolved->h_addr_list[0], resolved->h_length);
+        if (connect(socketHandle, (sockaddr*)&address, sizeof(address)) == SOCKET_ERROR)
+            throw std::string("Could not connect to the tlsp proxy.");
+
+        size_t sent = 0;
+        while (sent < request.size())
+        {
+            int amount = send(socketHandle, request.data() + sent,
+                             (int)(request.size() - sent), 0);
+            if (amount == SOCKET_ERROR || amount == 0)
+                throw std::string("Could not send the HTTP request to the proxy.");
+            sent += amount;
+        }
+
+        char buffer[2048];
+        for (;;)
+        {
+            int amount = recv(socketHandle, buffer, sizeof(buffer), 0);
+            if (amount == 0) break;
+            if (amount == SOCKET_ERROR)
+                throw std::string("The HTTP response from the proxy was interrupted or timed out.");
+            if (response.size() + amount > 1024 * 1024)
+                throw std::string("The HTTP response exceeded the 1 MB safety limit.");
+            response.append(buffer, amount);
+        }
+    }
+    catch (...)
+    {
+        if (socketHandle != INVALID_SOCKET) closesocket(socketHandle);
+        WSACleanup();
+        throw;
+    }
+    if (socketHandle != INVALID_SOCKET) closesocket(socketHandle);
+    WSACleanup();
+
+    int headerEnd = FindHeaderEnd(response);
+    if (headerEnd < 0) throw std::string("The proxy returned an invalid HTTP response.");
+    std::string headers = response.substr(0, headerEnd);
+    std::string responseBody = response.substr(headerEnd + 4);
+    std::string lowerHeaders = Lower(headers);
+    if (lowerHeaders.find("transfer-encoding: chunked") != std::string::npos)
+        responseBody = DecodeChunked(responseBody);
+
+    size_t lineEnd = headers.find("\r\n");
+    std::string statusLine = headers.substr(0, lineEnd);
+    size_t firstSpace = statusLine.find(' ');
+    if (firstSpace == std::string::npos)
+        throw std::string("The proxy returned an invalid HTTP status line.");
+    int status = atoi(statusLine.c_str() + firstSpace + 1);
+    if (status < 200 || status >= 300)
+    {
+        try
+        {
+            JsonValue error = JsonValue::Parse(responseBody);
+            const std::string& message = error.Get("message").AsString();
+            if (!message.empty()) throw std::string("Discord: ") + message;
+        }
+        catch (const std::string& error)
+        {
+            if (error.compare(0, 9, "Discord: ") == 0) throw;
+        }
+        throw std::string("Discord returned HTTP error ") + statusLine + ".";
+    }
+    if (responseBody.empty()) return JsonValue();
+    return JsonValue::Parse(responseBody);
+}
