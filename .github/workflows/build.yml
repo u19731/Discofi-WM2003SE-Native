@@ -70,43 +70,32 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP "eVC4.exe"
           $mediaUrl = $env:EVC4_MEDIA_URL
           if ([string]::IsNullOrWhiteSpace($mediaUrl)) {
-            $query = [Uri]::EscapeDataString(
-              'title:"eMbedded Visual C++ 4.0" OR title:"eVC4"'
+            $catalogUrl = "https://www.hpcfactor.com/developer/"
+            $catalog = Invoke-WebRequest -Uri $catalogUrl -TimeoutSec 45
+            $links = [regex]::Matches(
+              $catalog.Content,
+              '(?is)<a\b[^>]*href=["'']([^"'']+)["''][^>]*>(.*?)</a>'
             )
-            $searchUrl = "https://archive.org/advancedsearch.php?q=$query&fl%5B%5D=identifier&fl%5B%5D=title&rows=100&output=json"
-            $search = Invoke-RestMethod -Uri $searchUrl
-            $items = @($search.response.docs | Where-Object {
-              $_.title -match "(?i)eMbedded Visual C\+\+ 4|eVC4"
-            })
-            foreach ($item in $items) {
-              $metadata = Invoke-RestMethod `
-                -Uri "https://archive.org/metadata/$($item.identifier)"
-              $files = @($metadata.files | Where-Object {
-                $_.name -match "(?i)\.(exe|iso|zip|7z|rar)$" -and
-                $_.source -ne "metadata"
-              } | Sort-Object @{
-                Expression = {
-                  if ($_.name -match "(?i)eVC4.*\.exe$") { 0 }
-                  elseif ($_.name -match "(?i)\.iso$") { 1 }
-                  elseif ($_.name -match "(?i)\.exe$") { 2 }
-                  else { 3 }
-                }
-              })
-              if ($files.Count -gt 0) {
-                $encodedName = [Uri]::EscapeDataString($files[0].name)
-                $mediaUrl = "https://archive.org/download/$($item.identifier)/$encodedName"
-                Write-Host "Selected archival item: $($item.title) / $($files[0].name)"
+            foreach ($link in $links) {
+              $href = [System.Net.WebUtility]::HtmlDecode($link.Groups[1].Value)
+              $label = [System.Net.WebUtility]::HtmlDecode(
+                [regex]::Replace($link.Groups[2].Value, "<[^>]+>", "")
+              )
+              if (($label + " " + $href) -match "(?i)eMbedded Visual C\+\+ 4|eVC4" -and
+                  $href -match "(?i)\.(exe|iso|zip|7z|rar)(\?|$)") {
+                $mediaUrl = ([Uri]::new([Uri]$catalogUrl, $href)).AbsoluteUri
+                Write-Host "Found eVC++ media link on HPC:Factor: $mediaUrl"
                 break
               }
             }
           }
           if ([string]::IsNullOrWhiteSpace($mediaUrl)) {
-            throw "No eVC++ 4 media was found in the Archive.org catalog. Supply a direct, legally obtained EXE/ISO URL using the evc4_media_url workflow input."
+            throw "The HPC:Factor catalog did not expose a direct eVC++ 4 media link. Supply a direct, legally obtained EXE/ISO URL using the evc4_media_url workflow input."
           }
           if ($mediaUrl -notmatch "^https://") {
             throw "The eVC++ media URL must use HTTPS."
           }
-          Invoke-WebRequest -Uri $mediaUrl -OutFile $installer
+          Invoke-WebRequest -Uri $mediaUrl -OutFile $installer -TimeoutSec 180
           if ((Get-Item $installer).Length -lt 1000000) {
             throw "The downloaded eVC++ media is unexpectedly small."
           }
