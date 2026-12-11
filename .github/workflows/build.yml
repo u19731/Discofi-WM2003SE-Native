@@ -162,11 +162,11 @@ jobs:
 
           "compiler=$($compiler.FullName)" >> $env:GITHUB_OUTPUT
           "tool_bin=$toolBin" >> $env:GITHUB_OUTPUT
-          "include=$standardInclude;$smartphoneInclude" >> $env:GITHUB_OUTPUT
-          "lib=$standardLib;$smartphoneLib" >> $env:GITHUB_OUTPUT
+          "include=$smartphoneInclude;$standardInclude" >> $env:GITHUB_OUTPUT
+          "lib=$smartphoneLib;$standardLib" >> $env:GITHUB_OUTPUT
           Write-Host "ARMV4 compiler: $($compiler.FullName)"
-          Write-Host "SDK headers: $standardInclude; $smartphoneInclude"
-          Write-Host "SDK libraries: $standardLib; $smartphoneLib"
+          Write-Host "SDK headers: $smartphoneInclude; $standardInclude"
+          Write-Host "SDK libraries: $smartphoneLib; $standardLib"
 
       - name: Cache verified eVC++ 4 media
         if: always() && inputs.evc4_media_url == '' && steps.toolchain.outputs.media_verified == 'true' && steps.evc4-cache.outputs.cache-hit != 'true'
