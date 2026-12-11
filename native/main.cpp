@@ -44,6 +44,7 @@ enum ControlId
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
+static HINSTANCE AppInstance;
 static HWND MainWindow;
 static HWND ProxyLabel;
 static HWND ProxyEdit;
@@ -115,7 +116,7 @@ static HWND AddControl(const TCHAR* type, const TCHAR* text, DWORD style,
 {
     return CreateWindow(type, text, WS_CHILD | WS_VISIBLE | style,
                         0, 0, 10, 10, parent, (HMENU)id,
-                        (HINSTANCE)GetWindowLong(parent, GWL_HINSTANCE), 0);
+                        AppInstance, 0);
 }
 
 static void SetStatus(const std::string& value)
@@ -401,7 +402,7 @@ static void Logout()
     try
     {
         Storage::SaveToken("");
-        CurrentToken.clear();
+        CurrentToken = "";
         SetWindowText(TokenEdit, TEXT(""));
         ShowLogin();
     }
@@ -543,8 +544,9 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     return DefWindowProc(window, message, wParam, lParam);
 }
 
-int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int showCommand)
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
 {
+    AppInstance = instance;
     WNDCLASS windowClass;
     ZeroMemory(&windowClass, sizeof(windowClass));
     windowClass.style = CS_HREDRAW | CS_VREDRAW;

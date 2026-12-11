@@ -201,7 +201,7 @@ jobs:
             & $env:EVC_COMPILER /nologo /W3 /GX `
               /D_WIN32_WCE=0x420 /D"SMARTPHONE 2003" `
               /DARM /D_ARM_ /DARMV4 /DUNDER_CE=0x420 `
-              /DUNICODE /D_UNICODE /DNDEBUG /O2 /MT /c `
+              /DUNICODE /D_UNICODE /DNDEBUG /O2 /c `
               "/Fo$object" $source
             if ($LASTEXITCODE -ne 0) {
               throw "ARMV4 compilation failed for $source (exit code $LASTEXITCODE)."
