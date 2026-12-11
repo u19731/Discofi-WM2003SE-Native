@@ -12,6 +12,10 @@ on:
         description: "Optional release tag to create after a successful build"
         required: false
         type: string
+      evc4_media_url:
+        description: "Optional direct URL to licensed Microsoft eVC++ 4 media (EXE/ISO); leave blank to search Internet Archive"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -59,18 +63,54 @@ jobs:
       - name: Download and inspect Microsoft eVC++ 4 toolchain
         id: toolchain
         shell: pwsh
+        env:
+          EVC4_MEDIA_URL: ${{ inputs.evc4_media_url }}
         run: |
           $ErrorActionPreference = "Stop"
           $installer = Join-Path $env:RUNNER_TEMP "eVC4.exe"
-          Invoke-WebRequest `
-            -Uri "https://download.microsoft.com/download/c/3/f/c3f8b58b-9753-4c2e-8b96-2dfe3476a2f7/eVC4.exe" `
-            -OutFile $installer
-
-          $signature = Get-AuthenticodeSignature -FilePath $installer
-          if ($signature.Status -ne "Valid" -or
-              $signature.SignerCertificate.Subject -notmatch "Microsoft") {
-            throw "The eVC++ installer does not have a valid Microsoft Authenticode signature."
+          $mediaUrl = $env:EVC4_MEDIA_URL
+          if ([string]::IsNullOrWhiteSpace($mediaUrl)) {
+            $query = [Uri]::EscapeDataString(
+              'title:"eMbedded Visual C++ 4.0" OR title:"eVC4"'
+            )
+            $searchUrl = "https://archive.org/advancedsearch.php?q=$query&fl%5B%5D=identifier&fl%5B%5D=title&rows=100&output=json"
+            $search = Invoke-RestMethod -Uri $searchUrl
+            $items = @($search.response.docs | Where-Object {
+              $_.title -match "(?i)eMbedded Visual C\+\+ 4|eVC4"
+            })
+            foreach ($item in $items) {
+              $metadata = Invoke-RestMethod `
+                -Uri "https://archive.org/metadata/$($item.identifier)"
+              $files = @($metadata.files | Where-Object {
+                $_.name -match "(?i)\.(exe|iso|zip|7z|rar)$" -and
+                $_.source -ne "metadata"
+              } | Sort-Object @{
+                Expression = {
+                  if ($_.name -match "(?i)eVC4.*\.exe$") { 0 }
+                  elseif ($_.name -match "(?i)\.iso$") { 1 }
+                  elseif ($_.name -match "(?i)\.exe$") { 2 }
+                  else { 3 }
+                }
+              })
+              if ($files.Count -gt 0) {
+                $encodedName = [Uri]::EscapeDataString($files[0].name)
+                $mediaUrl = "https://archive.org/download/$($item.identifier)/$encodedName"
+                Write-Host "Selected archival item: $($item.title) / $($files[0].name)"
+                break
+              }
+            }
           }
+          if ([string]::IsNullOrWhiteSpace($mediaUrl)) {
+            throw "No eVC++ 4 media was found in the Archive.org catalog. Supply a direct, legally obtained EXE/ISO URL using the evc4_media_url workflow input."
+          }
+          if ($mediaUrl -notmatch "^https://") {
+            throw "The eVC++ media URL must use HTTPS."
+          }
+          Invoke-WebRequest -Uri $mediaUrl -OutFile $installer
+          if ((Get-Item $installer).Length -lt 1000000) {
+            throw "The downloaded eVC++ media is unexpectedly small."
+          }
+          Write-Host "Downloaded eVC++ media size: $((Get-Item $installer).Length) bytes"
 
           $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
           if (-not (Test-Path $sevenZip)) {
@@ -93,6 +133,11 @@ jobs:
               Select-Object -ExpandProperty FullName |
               Write-Host
             throw "The eVC++ package did not contain the ARMV4 compiler."
+          }
+          $compilerSignature = Get-AuthenticodeSignature -FilePath $compiler.FullName
+          if ($compilerSignature.Status -ne "Valid" -or
+              $compilerSignature.SignerCertificate.Subject -notmatch "Microsoft") {
+            throw "The extracted ARM compiler does not have a valid Microsoft Authenticode signature."
           }
 
           $standardSdk = Get-ChildItem -Path $media -Filter "STANDARD_SDK.msi" `
