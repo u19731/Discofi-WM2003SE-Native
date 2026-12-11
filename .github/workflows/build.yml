@@ -13,7 +13,7 @@ on:
         required: false
         type: string
       evc4_media_url:
-        description: "Optional direct URL to licensed Microsoft eVC++ 4 media (EXE/ISO); leave blank to search Internet Archive"
+        description: "Optional HTTPS URL to licensed Microsoft eVC++ 4 media (EXE/ISO); leave blank to use the archived Japanese SP4 installer"
         required: false
         type: string
 
@@ -60,6 +60,14 @@ jobs:
             throw "Smartphone SDK installation failed with exit code $($process.ExitCode)."
           }
 
+      - name: Restore eVC++ 4 media cache
+        id: evc4-cache
+        if: inputs.evc4_media_url == ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/eVC4.exe
+          key: evc4-ja-sp4-v1
+
       - name: Download and inspect Microsoft eVC++ 4 toolchain
         id: toolchain
         shell: pwsh
@@ -70,79 +78,26 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP "eVC4.exe"
           $mediaUrl = $env:EVC4_MEDIA_URL
           if ([string]::IsNullOrWhiteSpace($mediaUrl)) {
-            try {
-              $query = [Uri]::EscapeDataString(
-                'title:"eMbedded Visual C++ 4.0" AND mediatype:software'
-              )
-              $searchUrl = "https://archive.org/advancedsearch.php?q=$query&fl%5B%5D=identifier&fl%5B%5D=title&rows=50&output=json"
-              $search = Invoke-RestMethod -Uri $searchUrl -TimeoutSec 20
-              $items = @($search.response.docs | Where-Object {
-                $_.title -match "(?i)eMbedded Visual C\+\+ 4\.0" -and
-                $_.title -notmatch "(?i)catalog link|documentation"
-              } | Select-Object -First 10)
-              Write-Host "Archive.org candidate items: $($items.Count)"
-              foreach ($item in $items) {
-                Write-Host "Checking Archive.org item: $($item.identifier) / $($item.title)"
-                $metadata = Invoke-RestMethod `
-                  -Uri "https://archive.org/metadata/$($item.identifier)" `
-                  -TimeoutSec 15
-                $files = @($metadata.files | Where-Object {
-                  $_.name -match "(?i)\.(exe|iso|zip|7z|rar)$" -and
-                  $_.source -ne "metadata"
-                } | Sort-Object @{
-                  Expression = {
-                    if ($_.name -match "(?i)eVC4.*\.exe$") { 0 }
-                    elseif ($_.name -match "(?i)\.iso$") { 1 }
-                    elseif ($_.name -match "(?i)\.exe$") { 2 }
-                    else { 3 }
-                  }
-                })
-                if ($files.Count -gt 0) {
-                  $encodedName = [Uri]::EscapeDataString($files[0].name)
-                  $mediaUrl = "https://archive.org/download/$($item.identifier)/$encodedName"
-                  Write-Host "Selected eVC++ media: $mediaUrl"
-                  break
-                }
-              }
-            }
-            catch {
-              Write-Warning "Archive.org lookup failed or timed out: $($_.Exception.Message)"
-            }
-          }
-          if ([string]::IsNullOrWhiteSpace($mediaUrl)) {
-            $catalogUrl = "https://www.hpcfactor.com/developer/"
-            $catalog = Invoke-WebRequest -Uri $catalogUrl -TimeoutSec 30
-            $links = [regex]::Matches(
-              $catalog.Content,
-              '(?is)<a\b[^>]*href=["'']([^"'']+)["''][^>]*>(.*?)</a>'
-            )
-            foreach ($link in $links) {
-              $href = [System.Net.WebUtility]::HtmlDecode($link.Groups[1].Value)
-              $label = [System.Net.WebUtility]::HtmlDecode(
-                [regex]::Replace($link.Groups[2].Value, "<[^>]+>", "")
-              )
-              if (($label + " " + $href) -match "(?i)embedded|eVC|visual C\+\+") {
-                Write-Host "HPC:Factor toolchain link: $label -> $href"
-              }
-              if (($label + " " + $href) -match "(?i)eMbedded Visual C\+\+ 4|eVC4" -and
-                  $href -match "(?i)\.(exe|iso|zip|7z|rar)(\?|$)") {
-                $mediaUrl = ([Uri]::new([Uri]$catalogUrl, $href)).AbsoluteUri
-                Write-Host "Found eVC++ media link on HPC:Factor: $mediaUrl"
-                break
-              }
-            }
-          }
-          if ([string]::IsNullOrWhiteSpace($mediaUrl)) {
-            throw "The HPC:Factor catalog did not expose a direct eVC++ 4 media link. Supply a direct, legally obtained EXE/ISO URL using the evc4_media_url workflow input."
+            $mediaUrl = "https://archive.org/download/ja-evc4/JA_eVC4.exe"
           }
           if ($mediaUrl -notmatch "^https://") {
             throw "The eVC++ media URL must use HTTPS."
           }
-          Invoke-WebRequest -Uri $mediaUrl -OutFile $installer -TimeoutSec 180
+          if (-not (Test-Path $installer)) {
+            Invoke-WebRequest -Uri $mediaUrl -OutFile $installer -TimeoutSec 300
+          }
           if ((Get-Item $installer).Length -lt 1000000) {
             throw "The downloaded eVC++ media is unexpectedly small."
           }
           Write-Host "Downloaded eVC++ media size: $((Get-Item $installer).Length) bytes"
+          $mediaSignature = Get-AuthenticodeSignature -FilePath $installer
+          Write-Host "eVC++ media signature status: $($mediaSignature.Status)"
+          Write-Host "eVC++ media signer: $($mediaSignature.SignerCertificate.Subject)"
+          if ($mediaSignature.Status -ne "Valid" -or
+              $mediaSignature.SignerCertificate.Subject -notmatch "Microsoft") {
+            throw "The eVC++ media does not have a valid Microsoft Authenticode signature."
+          }
+          "media_verified=true" >> $env:GITHUB_OUTPUT
 
           $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
           if (-not (Test-Path $sevenZip)) {
@@ -166,12 +121,6 @@ jobs:
               Write-Host
             throw "The eVC++ package did not contain the ARMV4 compiler."
           }
-          $compilerSignature = Get-AuthenticodeSignature -FilePath $compiler.FullName
-          if ($compilerSignature.Status -ne "Valid" -or
-              $compilerSignature.SignerCertificate.Subject -notmatch "Microsoft") {
-            throw "The extracted ARM compiler does not have a valid Microsoft Authenticode signature."
-          }
-
           $standardSdk = Get-ChildItem -Path $media -Filter "STANDARD_SDK.msi" `
             -File -Recurse | Select-Object -First 1
           if (-not $standardSdk) {
@@ -221,6 +170,13 @@ jobs:
           Write-Host "ARMV4 compiler: $($compiler.FullName)"
           Write-Host "SDK headers: $evcInclude; $standardInclude; $smartphoneInclude"
           Write-Host "SDK libraries: $evcLib; $standardLib; $smartphoneLib"
+
+      - name: Cache verified eVC++ 4 media
+        if: inputs.evc4_media_url == '' && steps.toolchain.outputs.media_verified == 'true' && steps.evc4-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/eVC4.exe
+          key: evc4-ja-sp4-v1
 
       - name: Compile and link ARMV4 executable
         shell: pwsh
