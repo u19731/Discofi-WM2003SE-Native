@@ -2,6 +2,11 @@
 #include <tchar.h>
 #include <string>
 #include <vector>
+#if defined(_WIN32_WCE)
+#include <typeinfo>
+
+type_info::~type_info() {}
+#endif
 
 #include "DiscordApi.hpp"
 #include "Storage.hpp"
