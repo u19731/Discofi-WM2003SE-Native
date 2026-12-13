@@ -184,7 +184,8 @@ static std::string TrimAndCapToken(const std::string& raw)
 static unsigned __int64 ParseSnowflake(const std::string& idStr)
 {
     unsigned __int64 value = 0;
-    for (size_t i = 0; i < idStr.size(); ++i)
+    size_t i = 0;
+    for (i = 0; i < idStr.size(); ++i)
     {
         char c = idStr[i];
         if (c < '0' || c > '9') return 0;
@@ -198,13 +199,13 @@ static std::string FormatSnowflakeTime(const std::string& idStr)
     unsigned __int64 sf = ParseSnowflake(idStr);
     if (sf == 0) return "";
     // Discord epoch: 2015-01-01T00:00:00Z = 1420070400000 ms
-    unsigned __int64 ms = (sf >> 22) + 1420070400000ULL;
-    unsigned __int64 sec = ms / 1000ULL;
+    unsigned __int64 ms = (sf >> 22) + 1420070400000ui64;
+    unsigned __int64 sec = ms / 1000ui64;
     // Windows FILETIME offset (1601-01-01 to 1970-01-01) = 11644473600 s
-    unsigned __int64 ft100ns = (sec + 11644473600ULL) * 10000000ULL;
+    unsigned __int64 ft100ns = (sec + 11644473600ui64) * 10000000ui64;
 
     FILETIME ft, localFt;
-    ft.dwLowDateTime = (DWORD)(ft100ns & 0xFFFFFFFFULL);
+    ft.dwLowDateTime = (DWORD)(ft100ns & 0xFFFFFFFFui64);
     ft.dwHighDateTime = (DWORD)(ft100ns >> 32);
     if (!FileTimeToLocalFileTime(&ft, &localFt)) return "";
 
@@ -220,12 +221,39 @@ static bool HasValidTokenPrefix(const std::string& token)
 {
     size_t dot = token.find('.');
     if (dot == std::string::npos || dot < 4) return false;
-    for (size_t i = 0; i < dot; ++i)
+    size_t i = 0;
+    for (i = 0; i < dot; ++i)
     {
         unsigned char c = (unsigned char)token[i];
         if (c <= ' ') return false;
     }
     return true;
+}
+
+static std::wstring Utf8ToWide(const std::string& input)
+{
+    if (input.empty()) return std::wstring();
+    int count = MultiByteToWideChar(CP_UTF8, 0, input.c_str(),
+                                    (int)input.size(), 0, 0);
+    if (count <= 0) throw std::string("Could not decode UTF-8 text.");
+    std::wstring output(count, L'\0');
+    if (MultiByteToWideChar(CP_UTF8, 0, input.c_str(), (int)input.size(),
+                            &output[0], count) != count)
+        throw std::string("Could not decode UTF-8 text.");
+    return output;
+}
+
+static std::string WideToUtf8(const std::wstring& input)
+{
+    if (input.empty()) return std::string();
+    int count = WideCharToMultiByte(CP_UTF8, 0, input.c_str(),
+                                    (int)input.size(), 0, 0, 0, 0);
+    if (count <= 0) throw std::string("Could not encode UTF-8 text.");
+    std::string output(count, '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, input.c_str(), (int)input.size(),
+                            &output[0], count, 0, 0) != count)
+        throw std::string("Could not encode UTF-8 text.");
+    return output;
 }
 
 static std::wstring ReadControl(HWND control)
@@ -467,7 +495,8 @@ static std::string BuildDmChannelName(const JsonValue& item)
 
     const JsonValue& recipients = item.Get("recipients");
     std::string combined;
-    for (int i = 0; i < recipients.Count(); ++i)
+    int i = 0;
+    for (i = 0; i < recipients.Count(); ++i)
     {
         std::string rName = JsonString(recipients.At(i), "global_name", "");
         if (rName.empty())
@@ -498,7 +527,8 @@ static void LoadChannels(int guildIndex)
                 std::string("/guilds/") + guild.id + "/channels");
 
         std::vector<std::pair<std::string, std::string> > categories;
-        for (int i = 0; i < list.Count(); ++i)
+        int i = 0;
+        for (i = 0; i < list.Count(); ++i)
         {
             const JsonValue& item = list.At(i);
             std::string type = JsonString(item, "type", "");
@@ -511,7 +541,7 @@ static void LoadChannels(int guildIndex)
             }
         }
 
-        for (int i = 0; i < list.Count(); ++i)
+        for (i = 0; i < list.Count(); ++i)
         {
             const JsonValue& item = list.At(i);
             Channel channel;
@@ -529,7 +559,8 @@ static void LoadChannels(int guildIndex)
             {
                 channel.name = JsonString(item, "name", "channel");
                 std::string parentId = JsonString(item, "parent_id", "");
-                for (size_t c = 0; c < categories.size(); ++c)
+                size_t c = 0;
+                for (c = 0; c < categories.size(); ++c)
                 {
                     if (categories[c].first == parentId)
                     {
@@ -576,7 +607,8 @@ static void LoadGuilds()
 
         JsonValue list = DiscordApi(CurrentProxy, CurrentToken)
             .Get("/users/@me/guilds");
-        for (int i = 0; i < list.Count(); ++i)
+        int i = 0;
+        for (i = 0; i < list.Count(); ++i)
         {
             const JsonValue& item = list.At(i);
             Guild guild;
@@ -615,7 +647,8 @@ static void LoadMessages(const std::string& paginationType,
             path += "&" + paginationType + "=" + anchorId;
 
         JsonValue list = DiscordApi(CurrentProxy, CurrentToken).Get(path);
-        for (int i = list.Count() - 1; i >= 0; --i)
+        int i = 0;
+        for (i = list.Count() - 1; i >= 0; --i)
         {
             const JsonValue& item = list.At(i);
             Message message;
@@ -636,7 +669,8 @@ static void LoadMessages(const std::string& paginationType,
             if (!timeStr.empty()) line += "[" + timeStr + "] ";
             if (!message.replyToId.empty()) line += "[R] ";
             line += message.author + ": " + message.content;
-            for (size_t j = 0; j < line.size(); ++j)
+            size_t j = 0;
+            for (j = 0; j < line.size(); ++j)
                 if (line[j] == '\r' || line[j] == '\n') line[j] = ' ';
             Messages.push_back(message);
             AddListItem(MessageList, line);
