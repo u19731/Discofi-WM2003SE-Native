@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <aygshell.h>
+#include <commctrl.h>
 #include <tchar.h>
 #include <stdio.h>
 #include <string>
@@ -9,6 +10,13 @@
 #include <typeinfo>
 
 type_info::~type_info() {}
+#endif
+
+#ifndef VK_TSOFT1
+#define VK_TSOFT1 VK_F1
+#endif
+#ifndef VK_TSOFT2
+#define VK_TSOFT2 VK_F2
 #endif
 
 #include "DiscordApi.hpp"
@@ -60,8 +68,8 @@ enum ControlId
     ID_EDIT,
     ID_DELETE,
     ID_LOGOUT,
-    IDM_SOFTKEY_LEFT = 200,
-    IDM_SOFTKEY_RIGHT
+    ID_SOFT_LEFT = 301,
+    ID_SOFT_RIGHT = 302
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
@@ -69,9 +77,8 @@ static const char* DefaultTlspProxy = "http://127.0.0.1:80";
 
 static HINSTANCE AppInstance;
 static HWND MainWindow;
-static HWND MenuBarWindow;
-static UINT LeftSoftkeyCmd = IDM_SOFTKEY_LEFT;
-static UINT RightSoftkeyCmd = IDM_SOFTKEY_RIGHT;
+static HWND LeftSoftButton;
+static HWND RightSoftButton;
 static HWND ProxyLabel;
 static HWND ProxyEdit;
 static HWND TokenLabel;
@@ -262,6 +269,21 @@ static HWND AddControl(const TCHAR* type, const TCHAR* text, DWORD style,
                         AppInstance, 0);
 }
 
+static void OnLeftSoftkey()
+{
+    PromptQuit();
+}
+
+static void OnRightSoftkey()
+{
+    if (!InChatView)
+        Login();
+    else if (SelectedChannel >= 0)
+        LoadMessages("", "", true);
+    else
+        LoadGuilds();
+}
+
 static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
                                          WPARAM wParam, LPARAM lParam)
 {
@@ -277,12 +299,12 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
             CycleFocus(FALSE);
             return 0;
         }
-        if (wParam == VK_F1)
+        if (wParam == VK_TSOFT1 || wParam == VK_F1)
         {
             OnLeftSoftkey();
             return 0;
         }
-        if (wParam == VK_F2)
+        if (wParam == VK_TSOFT2 || wParam == VK_F2)
         {
             OnRightSoftkey();
             return 0;
@@ -326,75 +348,12 @@ static void HideCloseButton(HWND window)
         SHDoneButton(window, SHDB_HIDE);
 }
 
-static void SetSlotLabelByIndex(int index, const TCHAR* text, UINT* outCmd)
-{
-    if (MenuBarWindow == 0) return;
-    int count = (int)SendMessage(MenuBarWindow, TB_BUTTONCOUNT, 0, 0);
-    if (index < 0 || index >= count) return;
-
-    TBBUTTON btn;
-    ZeroMemory(&btn, sizeof(btn));
-    if (!SendMessage(MenuBarWindow, TB_GETBUTTON, index, (LPARAM)&btn))
-        return;
-
-    UINT cmd = (UINT)btn.idCommand;
-    if (outCmd != 0) *outCmd = cmd;
-
-    TBBUTTONINFO tbbi;
-    ZeroMemory(&tbbi, sizeof(tbbi));
-    tbbi.cbSize = sizeof(tbbi);
-    tbbi.dwMask = TBIF_TEXT | TBIF_STATE;
-    tbbi.fsState = TBSTATE_ENABLED;
-    tbbi.pszText = (LPTSTR)text;
-    SendMessage(MenuBarWindow, TB_SETBUTTONINFO, cmd, (LPARAM)&tbbi);
-}
-
-static void CreateSoftkeyBar(HWND window)
-{
-    SHMENUBARINFO mbi;
-    ZeroMemory(&mbi, sizeof(mbi));
-    mbi.cbSize = sizeof(mbi);
-    mbi.hwndParent = window;
-    mbi.dwFlags = SHCMBF_EMPTYBAR;
-    mbi.hInstRes = AppInstance;
-    if (!SHCreateMenuBar(&mbi) || mbi.hwndMB == 0)
-        return;
-
-    MenuBarWindow = mbi.hwndMB;
-    SetSlotLabelByIndex(0, TEXT("Login"), &LeftSoftkeyCmd);
-    SetSlotLabelByIndex(1, TEXT("Exit"), &RightSoftkeyCmd);
-    SendMessage(MenuBarWindow, TB_AUTOSIZE, 0, 0);
-}
-
 static void UpdateSoftkeys()
 {
-    if (!InChatView)
-    {
-        SetSlotLabelByIndex(0, TEXT("Login"), &LeftSoftkeyCmd);
-        SetSlotLabelByIndex(1, TEXT("Exit"), &RightSoftkeyCmd);
-    }
-    else
-    {
-        SetSlotLabelByIndex(0, TEXT("Ref"), &LeftSoftkeyCmd);
-        SetSlotLabelByIndex(1, TEXT("Exit"), &RightSoftkeyCmd);
-    }
-    if (MenuBarWindow != 0)
-        SendMessage(MenuBarWindow, TB_AUTOSIZE, 0, 0);
-}
-
-static void OnLeftSoftkey()
-{
-    if (!InChatView)
-        Login();
-    else if (SelectedChannel >= 0)
-        LoadMessages("", "", true);
-    else
-        LoadGuilds();
-}
-
-static void OnRightSoftkey()
-{
-    PromptQuit();
+    if (LeftSoftButton != 0)
+        SetWindowText(LeftSoftButton, TEXT("Exit"));
+    if (RightSoftButton != 0)
+        SetWindowText(RightSoftButton, !InChatView ? TEXT("Login") : TEXT("Ref"));
 }
 
 static void FocusFirstVisibleControl()
@@ -444,20 +403,21 @@ static bool IsButtonControl(HWND hwnd)
            hwnd == TypingButton || hwnd == SendButton ||
            hwnd == ReplyButton || hwnd == PingButton ||
            hwnd == EditButton || hwnd == DeleteButton ||
-           hwnd == LogoutButton;
+           hwnd == LogoutButton || hwnd == LeftSoftButton ||
+           hwnd == RightSoftButton;
 }
 
 static bool HandleSmartphoneKeyDown(WPARAM key)
 {
     HWND focused = GetFocus();
 
-    if (key == VK_F1)
+    if (key == VK_TSOFT1 || key == VK_F1)
     {
         OnLeftSoftkey();
         return true;
     }
 
-    if (key == VK_F2)
+    if (key == VK_TSOFT2 || key == VK_F2)
     {
         OnRightSoftkey();
         return true;
@@ -553,6 +513,8 @@ static void ShowLogin()
     ShowWindow(TokenEdit, SW_SHOW);
     ShowWindow(ImportTokenButton, SW_SHOW);
     ShowWindow(StatusText, SW_SHOW);
+    ShowWindow(LeftSoftButton, SW_SHOW);
+    ShowWindow(RightSoftButton, SW_SHOW);
 
     ShowWindow(GuildList, SW_HIDE);
     ShowWindow(ChannelList, SW_HIDE);
@@ -570,7 +532,7 @@ static void ShowLogin()
     ShowWindow(LogoutButton, SW_HIDE);
 
     UpdateSoftkeys();
-    SetStatus("TLSP: 127.0.0.1:80 | LSK Login, RSK Exit.");
+    SetStatus("TLSP: 127.0.0.1:80 | Exit or Login.");
     if (ProxyEdit) SetFocus(ProxyEdit);
 }
 
@@ -598,6 +560,8 @@ static void ShowChat()
     ShowWindow(EditButton, SW_SHOW);
     ShowWindow(DeleteButton, SW_SHOW);
     ShowWindow(LogoutButton, SW_SHOW);
+    ShowWindow(LeftSoftButton, SW_SHOW);
+    ShowWindow(RightSoftButton, SW_SHOW);
 
     UpdateSoftkeys();
     SetStatus("Loading servers...");
@@ -1022,6 +986,13 @@ static void Layout(HWND window)
     int row = 20;
     int editHeight = 19;
     int buttonHeight = 19;
+    int softHeight = 20;
+    int softTop = height - softHeight;
+    if (softTop < 24) softTop = 24;
+
+    int halfW = width / 2;
+    MoveWindow(LeftSoftButton, 0, softTop, halfW, softHeight, TRUE);
+    MoveWindow(RightSoftButton, halfW, softTop, width - halfW, softHeight, TRUE);
 
     MoveWindow(ProxyLabel, margin, 4, width - margin * 2, 16, TRUE);
     MoveWindow(ProxyEdit, margin, 21, width - margin * 2, editHeight, TRUE);
@@ -1034,7 +1005,7 @@ static void Layout(HWND window)
     MoveWindow(ChannelList, margin, 23, width - margin * 2, row, TRUE);
     MoveWindow(StatusText, margin, 44, width - margin * 2, 14, TRUE);
 
-    int rowsBottomReserve = editHeight + buttonHeight * 2 + 6;
+    int rowsBottomReserve = editHeight + buttonHeight * 2 + softHeight + 6;
     int messagesTop = 59;
     int messageTop = height - rowsBottomReserve;
     if (messageTop < messagesTop + 32) messageTop = messagesTop + 32;
@@ -1106,6 +1077,10 @@ static void CreateControls(HWND window)
                              WS_TABSTOP, ID_DELETE, window);
     LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON |
                              WS_TABSTOP, ID_LOGOUT, window);
+    LeftSoftButton = AddControl(TEXT("BUTTON"), TEXT("Exit"), BS_PUSHBUTTON |
+                                WS_TABSTOP, ID_SOFT_LEFT, window);
+    RightSoftButton = AddControl(TEXT("BUTTON"), TEXT("Login"), BS_PUSHBUTTON |
+                                 WS_TABSTOP, ID_SOFT_RIGHT, window);
 
     OrigProxyEditProc = (WNDPROC)SetWindowLong(ProxyEdit, GWL_WNDPROC,
                                                (LONG)EditSubclassProc);
@@ -1134,7 +1109,6 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_CREATE:
         MainWindow = window;
         HideCloseButton(window);
-        CreateSoftkeyBar(window);
         try { CreateControls(window); }
         catch (const std::string& error)
         {
@@ -1154,35 +1128,18 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (ProxyEdit != 0) Layout(window);
         return 0;
 
-    case WM_HOTKEY:
-        if (wParam == VK_F1 || LOWORD(lParam) == VK_F1 ||
-            wParam == LeftSoftkeyCmd || wParam == IDM_SOFTKEY_LEFT)
-        {
-            OnLeftSoftkey();
-            return 0;
-        }
-        if (wParam == VK_F2 || LOWORD(lParam) == VK_F2 ||
-            wParam == RightSoftkeyCmd || wParam == IDM_SOFTKEY_RIGHT)
-        {
-            OnRightSoftkey();
-            return 0;
-        }
-        break;
-
     case WM_KEYDOWN:
         if (HandleSmartphoneKeyDown(wParam))
             return 0;
         break;
 
     case WM_COMMAND:
-        if (LOWORD(wParam) == LeftSoftkeyCmd ||
-            LOWORD(wParam) == IDM_SOFTKEY_LEFT)
+        if (LOWORD(wParam) == ID_SOFT_LEFT)
         {
             OnLeftSoftkey();
             return 0;
         }
-        if (LOWORD(wParam) == RightSoftkeyCmd ||
-            LOWORD(wParam) == IDM_SOFTKEY_RIGHT)
+        if (LOWORD(wParam) == ID_SOFT_RIGHT)
         {
             OnRightSoftkey();
             return 0;
@@ -1230,11 +1187,6 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_DESTROY:
-        if (MenuBarWindow != 0)
-        {
-            DestroyWindow(MenuBarWindow);
-            MenuBarWindow = 0;
-        }
         PostQuitMessage(0);
         return 0;
     }
