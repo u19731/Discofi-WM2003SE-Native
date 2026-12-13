@@ -139,13 +139,31 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
     bool failed = false;
     std::string failMessage;
 
-    hostent* resolved = gethostbyname(host.c_str());
-    if (resolved == 0 || resolved->h_addr_list == 0 || resolved->h_addr_list[0] == 0)
+    sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons((u_short)port);
+
+    unsigned long ipAddr = inet_addr(host.c_str());
+    if (ipAddr != INADDR_NONE)
     {
-        failed = true;
-        failMessage = "Could not resolve the proxy host.";
+        address.sin_addr.s_addr = ipAddr;
     }
     else
+    {
+        hostent* resolved = gethostbyname(host.c_str());
+        if (resolved == 0 || resolved->h_addr_list == 0 || resolved->h_addr_list[0] == 0)
+        {
+            failed = true;
+            failMessage = "Could not resolve the proxy host.";
+        }
+        else
+        {
+            memcpy(&address.sin_addr, resolved->h_addr_list[0], resolved->h_length);
+        }
+    }
+
+    if (!failed)
     {
         socketHandle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (socketHandle == INVALID_SOCKET)
@@ -163,11 +181,6 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
         setsockopt(socketHandle, SOL_SOCKET, SO_SNDTIMEO,
                    (const char*)&timeout, sizeof(timeout));
 
-        sockaddr_in address;
-        memset(&address, 0, sizeof(address));
-        address.sin_family = AF_INET;
-        address.sin_port = htons((u_short)port);
-        memcpy(&address.sin_addr, resolved->h_addr_list[0], resolved->h_length);
         if (connect(socketHandle, (sockaddr*)&address, sizeof(address)) == SOCKET_ERROR)
         {
             failed = true;
