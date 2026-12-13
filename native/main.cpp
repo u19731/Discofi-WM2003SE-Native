@@ -23,6 +23,8 @@ struct Channel
 {
     std::string id;
     std::string name;
+    std::string categoryName;
+    bool isDm;
 };
 
 struct Message
@@ -39,7 +41,9 @@ enum ControlId
     ID_PROXY,
     ID_TOKEN_LABEL,
     ID_TOKEN,
+    ID_IMPORT_TOKEN,
     ID_LOGIN,
+    ID_QUIT_LOGIN,
     ID_STATUS,
     ID_GUILDS,
     ID_CHANNELS,
@@ -54,7 +58,8 @@ enum ControlId
     ID_PING,
     ID_EDIT,
     ID_DELETE,
-    ID_LOGOUT
+    ID_LOGOUT,
+    ID_QUIT_CHAT
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
@@ -66,7 +71,9 @@ static HWND ProxyLabel;
 static HWND ProxyEdit;
 static HWND TokenLabel;
 static HWND TokenEdit;
+static HWND ImportTokenButton;
 static HWND LoginButton;
+static HWND QuitLoginButton;
 static HWND StatusText;
 static HWND GuildList;
 static HWND ChannelList;
@@ -82,6 +89,7 @@ static HWND PingButton;
 static HWND EditButton;
 static HWND DeleteButton;
 static HWND LogoutButton;
+static HWND QuitChatButton;
 
 static bool UpdatingLists = false;
 static bool InChatView = false;
@@ -97,6 +105,7 @@ static int SelectedChannel = -1;
 static void Layout(HWND window);
 static void LoadMessages(const std::string& paginationType,
                          const std::string& anchorId, bool selectNewest);
+static void ImportTokenFromFile();
 static void Login();
 static void SendChatMessage(bool asReply);
 static void EditMessage();
@@ -104,53 +113,7 @@ static void DeleteMessage();
 static void SendTypingIndicator();
 static void ToggleReplyPing();
 static void Logout();
-
-static unsigned __int64 ParseSnowflake(const std::string& idStr)
-{
-    unsigned __int64 value = 0;
-    for (size_t i = 0; i < idStr.size(); ++i)
-    {
-        char c = idStr[i];
-        if (c < '0' || c > '9') return 0;
-        value = value * 10 + (unsigned __int64)(c - '0');
-    }
-    return value;
-}
-
-static std::string FormatSnowflakeTime(const std::string& idStr)
-{
-    unsigned __int64 sf = ParseSnowflake(idStr);
-    if (sf == 0) return "";
-    // Discord epoch: 2015-01-01T00:00:00Z = 1420070400000 ms
-    unsigned __int64 ms = (sf >> 22) + 1420070400000ULL;
-    unsigned __int64 sec = ms / 1000ULL;
-    // Windows FILETIME epoch offset (1601-01-01 to 1970-01-01) = 11644473600 s
-    unsigned __int64 ft100ns = (sec + 11644473600ULL) * 10000000ULL;
-
-    FILETIME ft, localFt;
-    ft.dwLowDateTime = (DWORD)(ft100ns & 0xFFFFFFFFULL);
-    ft.dwHighDateTime = (DWORD)(ft100ns >> 32);
-    if (!FileTimeToLocalFileTime(&ft, &localFt)) return "";
-
-    SYSTEMTIME st;
-    if (!FileTimeToSystemTime(&localFt, &st)) return "";
-
-    char buf[16];
-    sprintf(buf, "%02u:%02u", (unsigned int)st.wHour, (unsigned int)st.wMinute);
-    return std::string(buf);
-}
-
-static bool HasValidTokenPrefix(const std::string& token)
-{
-    size_t dot = token.find('.');
-    if (dot == std::string::npos || dot < 4) return false;
-    for (size_t i = 0; i < dot; ++i)
-    {
-        unsigned char c = (unsigned char)token[i];
-        if (c <= ' ') return false;
-    }
-    return true;
-}
+static void PromptQuit();
 
 static std::wstring Utf8ToWide(const std::string& input)
 {
@@ -176,6 +139,93 @@ static std::string WideToUtf8(const std::wstring& input)
                             &output[0], count, 0, 0) != count)
         throw std::string("Could not encode UTF-8 text.");
     return output;
+}
+
+static std::basic_string<TCHAR> GetAppFolderFile(const char* name)
+{
+    TCHAR path[MAX_PATH];
+    DWORD length = GetModuleFileName(0, path, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH)
+        throw std::string("Could not locate the application folder.");
+    TCHAR* slash = _tcsrchr(path, TEXT('\\'));
+    if (slash == 0) throw std::string("Could not locate the application folder.");
+    slash[1] = 0;
+
+    size_t nameLen = strlen(name);
+    size_t pathLen = _tcslen(path);
+    if (pathLen + nameLen + 1 > MAX_PATH)
+        throw std::string("File path is too long.");
+
+    TCHAR full[MAX_PATH];
+    _tcscpy(full, path);
+    for (size_t i = 0; i < nameLen; ++i)
+        full[pathLen + i] = (TCHAR)name[i];
+    full[pathLen + nameLen] = 0;
+    return std::basic_string<TCHAR>(full);
+}
+
+static std::string TrimAndCapToken(const std::string& raw)
+{
+    size_t start = 0;
+    while (start < raw.size() &&
+           (raw[start] == ' ' || raw[start] == '\t' ||
+            raw[start] == '\r' || raw[start] == '\n'))
+        ++start;
+    size_t end = raw.size();
+    while (end > start &&
+           (raw[end - 1] == ' ' || raw[end - 1] == '\t' ||
+            raw[end - 1] == '\r' || raw[end - 1] == '\n'))
+        --end;
+    std::string trimmed = raw.substr(start, end - start);
+    if (trimmed.size() > 200) trimmed.resize(200);
+    return trimmed;
+}
+
+static unsigned __int64 ParseSnowflake(const std::string& idStr)
+{
+    unsigned __int64 value = 0;
+    for (size_t i = 0; i < idStr.size(); ++i)
+    {
+        char c = idStr[i];
+        if (c < '0' || c > '9') return 0;
+        value = value * 10 + (unsigned __int64)(c - '0');
+    }
+    return value;
+}
+
+static std::string FormatSnowflakeTime(const std::string& idStr)
+{
+    unsigned __int64 sf = ParseSnowflake(idStr);
+    if (sf == 0) return "";
+    // Discord epoch: 2015-01-01T00:00:00Z = 1420070400000 ms
+    unsigned __int64 ms = (sf >> 22) + 1420070400000ULL;
+    unsigned __int64 sec = ms / 1000ULL;
+    // Windows FILETIME offset (1601-01-01 to 1970-01-01) = 11644473600 s
+    unsigned __int64 ft100ns = (sec + 11644473600ULL) * 10000000ULL;
+
+    FILETIME ft, localFt;
+    ft.dwLowDateTime = (DWORD)(ft100ns & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = (DWORD)(ft100ns >> 32);
+    if (!FileTimeToLocalFileTime(&ft, &localFt)) return "";
+
+    SYSTEMTIME st;
+    if (!FileTimeToSystemTime(&localFt, &st)) return "";
+
+    char buf[16];
+    sprintf(buf, "%02u:%02u", (unsigned int)st.wHour, (unsigned int)st.wMinute);
+    return std::string(buf);
+}
+
+static bool HasValidTokenPrefix(const std::string& token)
+{
+    size_t dot = token.find('.');
+    if (dot == std::string::npos || dot < 4) return false;
+    for (size_t i = 0; i < dot; ++i)
+    {
+        unsigned char c = (unsigned char)token[i];
+        if (c <= ' ') return false;
+    }
+    return true;
 }
 
 static std::wstring ReadControl(HWND control)
@@ -232,7 +282,7 @@ static void CycleFocus(BOOL previous)
 
     HWND next = GetNextDlgTabItem(MainWindow, current, previous);
     int safety = 0;
-    while (next && next != current && safety < 40)
+    while (next && next != current && safety < 48)
     {
         if (IsWindowVisible(next) && IsWindowEnabled(next))
         {
@@ -251,10 +301,13 @@ static bool IsEditControl(HWND hwnd)
 
 static bool IsButtonControl(HWND hwnd)
 {
-    return hwnd == LoginButton || hwnd == OlderButton || hwnd == NewerButton ||
-           hwnd == RefreshButton || hwnd == TypingButton || hwnd == SendButton ||
-           hwnd == ReplyButton || hwnd == PingButton || hwnd == EditButton ||
-           hwnd == DeleteButton || hwnd == LogoutButton;
+    return hwnd == ImportTokenButton || hwnd == LoginButton ||
+           hwnd == QuitLoginButton || hwnd == OlderButton ||
+           hwnd == NewerButton || hwnd == RefreshButton ||
+           hwnd == TypingButton || hwnd == SendButton ||
+           hwnd == ReplyButton || hwnd == PingButton ||
+           hwnd == EditButton || hwnd == DeleteButton ||
+           hwnd == LogoutButton || hwnd == QuitChatButton;
 }
 
 static bool HandleSmartphoneKeyDown(WPARAM key)
@@ -332,7 +385,9 @@ static void ShowLogin()
     ShowWindow(ProxyEdit, SW_SHOW);
     ShowWindow(TokenLabel, SW_SHOW);
     ShowWindow(TokenEdit, SW_SHOW);
+    ShowWindow(ImportTokenButton, SW_SHOW);
     ShowWindow(LoginButton, SW_SHOW);
+    ShowWindow(QuitLoginButton, SW_SHOW);
     ShowWindow(StatusText, SW_SHOW);
 
     ShowWindow(GuildList, SW_HIDE);
@@ -349,6 +404,7 @@ static void ShowLogin()
     ShowWindow(EditButton, SW_HIDE);
     ShowWindow(DeleteButton, SW_HIDE);
     ShowWindow(LogoutButton, SW_HIDE);
+    ShowWindow(QuitChatButton, SW_HIDE);
     SetStatus("TLSP: 127.0.0.1:80 | D-Pad move, Enter select.");
     if (ProxyEdit) SetFocus(ProxyEdit);
 }
@@ -361,7 +417,9 @@ static void ShowChat()
     ShowWindow(ProxyEdit, SW_HIDE);
     ShowWindow(TokenLabel, SW_HIDE);
     ShowWindow(TokenEdit, SW_HIDE);
+    ShowWindow(ImportTokenButton, SW_HIDE);
     ShowWindow(LoginButton, SW_HIDE);
+    ShowWindow(QuitLoginButton, SW_HIDE);
 
     ShowWindow(GuildList, SW_SHOW);
     ShowWindow(ChannelList, SW_SHOW);
@@ -377,6 +435,7 @@ static void ShowChat()
     ShowWindow(EditButton, SW_SHOW);
     ShowWindow(DeleteButton, SW_SHOW);
     ShowWindow(LogoutButton, SW_SHOW);
+    ShowWindow(QuitChatButton, SW_SHOW);
     SetStatus("Loading servers...");
     if (GuildList) SetFocus(GuildList);
 }
@@ -401,6 +460,25 @@ static std::string JsonString(const JsonValue& object, const char* field,
            value.GetType() == JsonValue::Number ? value.AsString() : fallback;
 }
 
+static std::string BuildDmChannelName(const JsonValue& item)
+{
+    std::string explicitName = JsonString(item, "name", "");
+    if (!explicitName.empty()) return explicitName;
+
+    const JsonValue& recipients = item.Get("recipients");
+    std::string combined;
+    for (int i = 0; i < recipients.Count(); ++i)
+    {
+        std::string rName = JsonString(recipients.At(i), "global_name", "");
+        if (rName.empty())
+            rName = JsonString(recipients.At(i), "username", "");
+        if (rName.empty()) continue;
+        if (!combined.empty()) combined += ", ";
+        combined += rName;
+    }
+    return combined.empty() ? "Direct Message" : combined;
+}
+
 static void LoadChannels(int guildIndex)
 {
     try
@@ -418,28 +496,58 @@ static void LoadChannels(int guildIndex)
             ? DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me/channels")
             : DiscordApi(CurrentProxy, CurrentToken).Get(
                 std::string("/guilds/") + guild.id + "/channels");
+
+        std::vector<std::pair<std::string, std::string> > categories;
+        for (int i = 0; i < list.Count(); ++i)
+        {
+            const JsonValue& item = list.At(i);
+            std::string type = JsonString(item, "type", "");
+            if (type == "4")
+            {
+                std::string cid = JsonString(item, "id", "");
+                std::string cname = JsonString(item, "name", "");
+                if (!cid.empty() && !cname.empty())
+                    categories.push_back(std::make_pair(cid, cname));
+            }
+        }
+
         for (int i = 0; i < list.Count(); ++i)
         {
             const JsonValue& item = list.At(i);
             Channel channel;
             channel.id = JsonString(item, "id", "");
-            channel.name = JsonString(item, "name", "");
+            channel.isDm = (guild.id == "@me");
             std::string type = JsonString(item, "type", "");
-            if (channel.name.empty())
-            {
-                const JsonValue& recipients = item.Get("recipients");
-                if (recipients.Count() > 0)
-                {
-                    channel.name = JsonString(recipients.At(0), "global_name", "");
-                    if (channel.name.empty())
-                        channel.name = JsonString(recipients.At(0), "username", "");
-                }
-            }
-            if (channel.name.empty()) channel.name = "Channel";
             if (type == "2" || type == "4" || type == "13" || channel.id.empty())
                 continue;
+
+            if (channel.isDm)
+            {
+                channel.name = BuildDmChannelName(item);
+            }
+            else
+            {
+                channel.name = JsonString(item, "name", "channel");
+                std::string parentId = JsonString(item, "parent_id", "");
+                for (size_t c = 0; c < categories.size(); ++c)
+                {
+                    if (categories[c].first == parentId)
+                    {
+                        channel.categoryName = categories[c].second;
+                        break;
+                    }
+                }
+            }
+
             Channels.push_back(channel);
-            AddComboItem(ChannelList, channel.name);
+            std::string label;
+            if (channel.isDm)
+                label = "[DM] " + channel.name;
+            else if (!channel.categoryName.empty())
+                label = "[" + channel.categoryName + "] #" + channel.name;
+            else
+                label = "#" + channel.name;
+            AddComboItem(ChannelList, label);
         }
         if (!Channels.empty())
         {
@@ -565,21 +673,51 @@ static void ToggleReplyPing()
     SetStatus(SendReplyPing ? "Reply ping ON." : "Reply ping OFF.");
 }
 
+static void ImportTokenFromFile()
+{
+    try
+    {
+        std::basic_string<TCHAR> path = GetAppFolderFile("token.txt");
+        HANDLE file = CreateFile(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+        if (file == INVALID_HANDLE_VALUE)
+            throw std::string("Place token in token.txt next to exe.");
+
+        DWORD size = GetFileSize(file, 0);
+        if (size == INVALID_FILE_SIZE || size > 4096)
+        {
+            CloseHandle(file);
+            throw std::string("Invalid token.txt file size.");
+        }
+        std::string raw(size, '\0');
+        DWORD read = 0;
+        BOOL ok = size == 0 || ::ReadFile(file, &raw[0], size, &read, 0);
+        CloseHandle(file);
+        if (!ok || read != size)
+            throw std::string("Could not read token.txt.");
+
+        std::string token = TrimAndCapToken(raw);
+        if (token.empty())
+            throw std::string("token.txt is empty.");
+
+        SetWindowText(TokenEdit, Utf8ToWide(token).c_str());
+        SetStatus("Imported token from token.txt.");
+    }
+    catch (const std::string& error) { SetStatus(error); }
+}
+
 static void Login()
 {
     try
     {
         CurrentProxy = WideToUtf8(ReadControl(ProxyEdit));
-        CurrentToken = WideToUtf8(ReadControl(TokenEdit));
-        while (!CurrentProxy.empty() && CurrentProxy[CurrentProxy.size() - 1] == ' ')
-            CurrentProxy.erase(CurrentProxy.size() - 1);
-        while (!CurrentToken.empty() && CurrentToken[CurrentToken.size() - 1] == ' ')
-            CurrentToken.erase(CurrentToken.size() - 1);
+        CurrentToken = TrimAndCapToken(WideToUtf8(ReadControl(TokenEdit)));
         if (CurrentToken.empty()) throw std::string("Enter a Discord token.");
         if (!HasValidTokenPrefix(CurrentToken))
             throw std::string("Token format looks invalid.");
         if (CurrentProxy.empty()) CurrentProxy = DefaultTlspProxy;
         SetWindowText(ProxyEdit, Utf8ToWide(CurrentProxy).c_str());
+        SetWindowText(TokenEdit, Utf8ToWide(CurrentToken).c_str());
 
         SetStatus("Connecting via TLSP proxy...");
         DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me");
@@ -678,6 +816,15 @@ static void Logout()
     catch (const std::string& error) { SetStatus(error); }
 }
 
+static void PromptQuit()
+{
+    if (MessageBox(MainWindow, TEXT("Quit Discofi Native?"), TEXT("Discofi"),
+                   MB_YESNO | MB_ICONQUESTION) == IDYES)
+    {
+        DestroyWindow(MainWindow);
+    }
+}
+
 static void Layout(HWND window)
 {
     RECT client;
@@ -693,7 +840,12 @@ static void Layout(HWND window)
     MoveWindow(ProxyEdit, margin, 21, width - margin * 2, editHeight, TRUE);
     MoveWindow(TokenLabel, margin, 44, width - margin * 2, 16, TRUE);
     MoveWindow(TokenEdit, margin, 61, width - margin * 2, editHeight, TRUE);
-    MoveWindow(LoginButton, margin, 85, width - margin * 2, 22, TRUE);
+
+    int loginBtnW = (width - margin * 2) / 3;
+    MoveWindow(ImportTokenButton, margin, 85, loginBtnW, 22, TRUE);
+    MoveWindow(LoginButton, margin + loginBtnW, 85, loginBtnW, 22, TRUE);
+    MoveWindow(QuitLoginButton, margin + loginBtnW * 2, 85,
+               width - margin - (margin + loginBtnW * 2), 22, TRUE);
     MoveWindow(StatusText, margin, 111, width - margin * 2, 34, TRUE);
 
     MoveWindow(GuildList, margin, 2, width - margin * 2, row, TRUE);
@@ -720,13 +872,14 @@ static void Layout(HWND window)
                width - margin - (margin + w1 * 4), buttonHeight, TRUE);
 
     int row2Top = row1Top + buttonHeight + 2;
-    int w2 = (width - margin * 2) / 5;
+    int w2 = (width - margin * 2) / 6;
     MoveWindow(ReplyButton, margin, row2Top, w2, buttonHeight, TRUE);
     MoveWindow(PingButton, margin + w2, row2Top, w2, buttonHeight, TRUE);
     MoveWindow(EditButton, margin + w2 * 2, row2Top, w2, buttonHeight, TRUE);
     MoveWindow(DeleteButton, margin + w2 * 3, row2Top, w2, buttonHeight, TRUE);
-    MoveWindow(LogoutButton, margin + w2 * 4, row2Top,
-               width - margin - (margin + w2 * 4), buttonHeight, TRUE);
+    MoveWindow(LogoutButton, margin + w2 * 4, row2Top, w2, buttonHeight, TRUE);
+    MoveWindow(QuitChatButton, margin + w2 * 5, row2Top,
+               width - margin - (margin + w2 * 5), buttonHeight, TRUE);
 }
 
 static void CreateControls(HWND window)
@@ -739,8 +892,13 @@ static void CreateControls(HWND window)
                             ID_TOKEN_LABEL, window);
     TokenEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER | ES_AUTOHSCROLL |
                            ES_PASSWORD | WS_TABSTOP, ID_TOKEN, window);
+    ImportTokenButton = AddControl(TEXT("BUTTON"), TEXT("File"),
+                                   BS_PUSHBUTTON | WS_TABSTOP,
+                                   ID_IMPORT_TOKEN, window);
     LoginButton = AddControl(TEXT("BUTTON"), TEXT("Login"),
                              BS_PUSHBUTTON | WS_TABSTOP, ID_LOGIN, window);
+    QuitLoginButton = AddControl(TEXT("BUTTON"), TEXT("Quit"),
+                               BS_PUSHBUTTON | WS_TABSTOP, ID_QUIT_LOGIN, window);
     StatusText = AddControl(TEXT("STATIC"), TEXT(""), SS_LEFT, ID_STATUS, window);
     GuildList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
                           WS_VSCROLL | WS_TABSTOP, ID_GUILDS, window);
@@ -771,6 +929,8 @@ static void CreateControls(HWND window)
                              WS_TABSTOP, ID_DELETE, window);
     LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON |
                              WS_TABSTOP, ID_LOGOUT, window);
+    QuitChatButton = AddControl(TEXT("BUTTON"), TEXT("Quit"), BS_PUSHBUTTON |
+                              WS_TABSTOP, ID_QUIT_CHAT, window);
 
     std::string loadedProxy = Storage::LoadProxy();
     if (loadedProxy.empty()) loadedProxy = DefaultTlspProxy;
@@ -825,7 +985,10 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         {
             switch (LOWORD(wParam))
             {
+            case ID_IMPORT_TOKEN: ImportTokenFromFile(); break;
             case ID_LOGIN: Login(); break;
+            case ID_QUIT_LOGIN:
+            case ID_QUIT_CHAT: PromptQuit(); break;
             case ID_OLDER:
                 if (!Messages.empty())
                     LoadMessages("before", Messages.front().id, false);
