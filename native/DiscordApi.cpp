@@ -112,7 +112,8 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
         path.insert(0, "/api/v9");
 
     std::string body = jsonBody == 0 ? "" : *jsonBody;
-    std::string request = std::string(method) + " " + path + " HTTP/1.1\r\n";
+    std::string fullUrl = "http://discord.com" + path;
+    std::string request = std::string(method) + " " + fullUrl + " HTTP/1.1\r\n";
     request += "Host: discord.com\r\n";
     request += "Accept: application/json\r\n";
     request += "User-Agent: Discofi-WM2003SE-Native/1.0\r\n";
