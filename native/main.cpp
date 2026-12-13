@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <aygshell.h>
 #include <tchar.h>
 #include <stdio.h>
 #include <string>
@@ -44,8 +45,6 @@ enum ControlId
     ID_TOKEN_LABEL,
     ID_TOKEN,
     ID_IMPORT_TOKEN,
-    ID_LOGIN,
-    ID_QUIT_LOGIN,
     ID_STATUS,
     ID_GUILDS,
     ID_CHANNELS,
@@ -61,7 +60,8 @@ enum ControlId
     ID_EDIT,
     ID_DELETE,
     ID_LOGOUT,
-    ID_QUIT_CHAT
+    IDM_SOFTKEY_LEFT = 200,
+    IDM_SOFTKEY_RIGHT
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
@@ -69,13 +69,12 @@ static const char* DefaultTlspProxy = "http://127.0.0.1:80";
 
 static HINSTANCE AppInstance;
 static HWND MainWindow;
+static HWND MenuBarWindow;
 static HWND ProxyLabel;
 static HWND ProxyEdit;
 static HWND TokenLabel;
 static HWND TokenEdit;
 static HWND ImportTokenButton;
-static HWND LoginButton;
-static HWND QuitLoginButton;
 static HWND StatusText;
 static HWND GuildList;
 static HWND ChannelList;
@@ -91,7 +90,6 @@ static HWND PingButton;
 static HWND EditButton;
 static HWND DeleteButton;
 static HWND LogoutButton;
-static HWND QuitChatButton;
 
 static bool UpdatingLists = false;
 static bool InChatView = false;
@@ -116,6 +114,7 @@ static void SendTypingIndicator();
 static void ToggleReplyPing();
 static void Logout();
 static void PromptQuit();
+static void UpdateSoftkeys();
 
 static TString Utf8ToWide(const std::string& input)
 {
@@ -201,10 +200,8 @@ static std::string FormatSnowflakeTime(const std::string& idStr)
 {
     unsigned __int64 sf = ParseSnowflake(idStr);
     if (sf == 0) return "";
-    // Discord epoch: 2015-01-01T00:00:00Z = 1420070400000 ms
     unsigned __int64 ms = (sf >> 22) + 1420070400000ui64;
     unsigned __int64 sec = ms / 1000ui64;
-    // Windows FILETIME epoch offset (1601-01-01 to 1970-01-01) = 11644473600 s
     unsigned __int64 ft100ns = (sec + 11644473600ui64) * 10000000ui64;
 
     FILETIME ft, localFt;
@@ -264,6 +261,66 @@ static void SetStatus(const std::string& value)
     }
 }
 
+static void HideCloseButton(HWND window)
+{
+    if (window != 0)
+        SHDoneButton(window, SHDB_HIDE);
+}
+
+static void CreateSoftkeyBar(HWND window)
+{
+    SHMENUBARINFO mbi;
+    ZeroMemory(&mbi, sizeof(mbi));
+    mbi.cbSize = sizeof(mbi);
+    mbi.hwndParent = window;
+    mbi.dwFlags = SHCMBF_EMPTYBAR;
+    mbi.hInstRes = AppInstance;
+    if (SHCreateMenuBar(&mbi))
+        MenuBarWindow = mbi.hwndMB;
+}
+
+static void SetSoftkeyLabel(int buttonIndex, const TCHAR* text, int commandId)
+{
+    if (MenuBarWindow == 0) return;
+    TBBUTTONINFO tbbi;
+    ZeroMemory(&tbbi, sizeof(tbbi));
+    tbbi.cbSize = sizeof(tbbi);
+    tbbi.dwMask = TBIF_TEXT | TBIF_COMMAND | TBIF_STATE;
+    tbbi.idCommand = commandId;
+    tbbi.fsState = TBSTATE_ENABLED;
+    tbbi.pszText = (LPTSTR)text;
+    SendMessage(MenuBarWindow, TB_SETBUTTONINFO, buttonIndex, (LPARAM)&tbbi);
+}
+
+static void UpdateSoftkeys()
+{
+    if (!InChatView)
+    {
+        SetSoftkeyLabel(0, TEXT("Login"), IDM_SOFTKEY_LEFT);
+        SetSoftkeyLabel(1, TEXT("Quit"), IDM_SOFTKEY_RIGHT);
+    }
+    else
+    {
+        SetSoftkeyLabel(0, TEXT("Ref"), IDM_SOFTKEY_LEFT);
+        SetSoftkeyLabel(1, TEXT("Quit"), IDM_SOFTKEY_RIGHT);
+    }
+}
+
+static void OnLeftSoftkey()
+{
+    if (!InChatView)
+        Login();
+    else if (SelectedChannel >= 0)
+        LoadMessages("", "", true);
+    else
+        LoadGuilds();
+}
+
+static void OnRightSoftkey()
+{
+    PromptQuit();
+}
+
 static void FocusFirstVisibleControl()
 {
     if (!InChatView)
@@ -306,18 +363,29 @@ static bool IsEditControl(HWND hwnd)
 
 static bool IsButtonControl(HWND hwnd)
 {
-    return hwnd == ImportTokenButton || hwnd == LoginButton ||
-           hwnd == QuitLoginButton || hwnd == OlderButton ||
+    return hwnd == ImportTokenButton || hwnd == OlderButton ||
            hwnd == NewerButton || hwnd == RefreshButton ||
            hwnd == TypingButton || hwnd == SendButton ||
            hwnd == ReplyButton || hwnd == PingButton ||
            hwnd == EditButton || hwnd == DeleteButton ||
-           hwnd == LogoutButton || hwnd == QuitChatButton;
+           hwnd == LogoutButton;
 }
 
 static bool HandleSmartphoneKeyDown(WPARAM key)
 {
     HWND focused = GetFocus();
+
+    if (key == VK_F1)
+    {
+        OnLeftSoftkey();
+        return true;
+    }
+
+    if (key == VK_F2)
+    {
+        OnRightSoftkey();
+        return true;
+    }
 
     if (key == VK_TAB)
     {
@@ -350,6 +418,38 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
         }
     }
 
+    if (key == VK_UP)
+    {
+        if (focused == MessageList)
+        {
+            int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
+            int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+            if (count > 0 && cur != LB_ERR && cur > 0)
+            {
+                SendMessage(MessageList, LB_SETCURSEL, cur - 1, 0);
+                return true;
+            }
+        }
+        CycleFocus(TRUE);
+        return true;
+    }
+
+    if (key == VK_DOWN)
+    {
+        if (focused == MessageList)
+        {
+            int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
+            int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+            if (count > 0 && cur != LB_ERR && cur + 1 < count)
+            {
+                SendMessage(MessageList, LB_SETCURSEL, cur + 1, 0);
+                return true;
+            }
+        }
+        CycleFocus(FALSE);
+        return true;
+    }
+
     if (!IsEditControl(focused))
     {
         if (key == VK_RIGHT)
@@ -360,21 +460,6 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
         if (key == VK_LEFT)
         {
             CycleFocus(TRUE);
-            return true;
-        }
-    }
-
-    if (focused == MessageList && (key == VK_UP || key == VK_DOWN))
-    {
-        int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
-        if (count > 0)
-        {
-            int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-            if (cur == LB_ERR) cur = (key == VK_DOWN) ? 0 : count - 1;
-            else cur += (key == VK_DOWN) ? 1 : -1;
-            if (cur < 0) cur = 0;
-            if (cur >= count) cur = count - 1;
-            SendMessage(MessageList, LB_SETCURSEL, cur, 0);
             return true;
         }
     }
@@ -391,8 +476,6 @@ static void ShowLogin()
     ShowWindow(TokenLabel, SW_SHOW);
     ShowWindow(TokenEdit, SW_SHOW);
     ShowWindow(ImportTokenButton, SW_SHOW);
-    ShowWindow(LoginButton, SW_SHOW);
-    ShowWindow(QuitLoginButton, SW_SHOW);
     ShowWindow(StatusText, SW_SHOW);
 
     ShowWindow(GuildList, SW_HIDE);
@@ -409,8 +492,9 @@ static void ShowLogin()
     ShowWindow(EditButton, SW_HIDE);
     ShowWindow(DeleteButton, SW_HIDE);
     ShowWindow(LogoutButton, SW_HIDE);
-    ShowWindow(QuitChatButton, SW_HIDE);
-    SetStatus("TLSP: 127.0.0.1:80 | D-Pad move, Enter select.");
+
+    UpdateSoftkeys();
+    SetStatus("TLSP: 127.0.0.1:80 | LSK Login, RSK Quit.");
     if (ProxyEdit) SetFocus(ProxyEdit);
 }
 
@@ -423,8 +507,6 @@ static void ShowChat()
     ShowWindow(TokenLabel, SW_HIDE);
     ShowWindow(TokenEdit, SW_HIDE);
     ShowWindow(ImportTokenButton, SW_HIDE);
-    ShowWindow(LoginButton, SW_HIDE);
-    ShowWindow(QuitLoginButton, SW_HIDE);
 
     ShowWindow(GuildList, SW_SHOW);
     ShowWindow(ChannelList, SW_SHOW);
@@ -440,7 +522,8 @@ static void ShowChat()
     ShowWindow(EditButton, SW_SHOW);
     ShowWindow(DeleteButton, SW_SHOW);
     ShowWindow(LogoutButton, SW_SHOW);
-    ShowWindow(QuitChatButton, SW_SHOW);
+
+    UpdateSoftkeys();
     SetStatus("Loading servers...");
     if (GuildList) SetFocus(GuildList);
 }
@@ -854,12 +937,7 @@ static void Layout(HWND window)
     MoveWindow(ProxyEdit, margin, 21, width - margin * 2, editHeight, TRUE);
     MoveWindow(TokenLabel, margin, 44, width - margin * 2, 16, TRUE);
     MoveWindow(TokenEdit, margin, 61, width - margin * 2, editHeight, TRUE);
-
-    int loginBtnW = (width - margin * 2) / 3;
-    MoveWindow(ImportTokenButton, margin, 85, loginBtnW, 22, TRUE);
-    MoveWindow(LoginButton, margin + loginBtnW, 85, loginBtnW, 22, TRUE);
-    MoveWindow(QuitLoginButton, margin + loginBtnW * 2, 85,
-               width - margin - (margin + loginBtnW * 2), 22, TRUE);
+    MoveWindow(ImportTokenButton, margin, 85, width - margin * 2, 22, TRUE);
     MoveWindow(StatusText, margin, 111, width - margin * 2, 34, TRUE);
 
     MoveWindow(GuildList, margin, 2, width - margin * 2, row, TRUE);
@@ -886,14 +964,13 @@ static void Layout(HWND window)
                width - margin - (margin + w1 * 4), buttonHeight, TRUE);
 
     int row2Top = row1Top + buttonHeight + 2;
-    int w2 = (width - margin * 2) / 6;
+    int w2 = (width - margin * 2) / 5;
     MoveWindow(ReplyButton, margin, row2Top, w2, buttonHeight, TRUE);
     MoveWindow(PingButton, margin + w2, row2Top, w2, buttonHeight, TRUE);
     MoveWindow(EditButton, margin + w2 * 2, row2Top, w2, buttonHeight, TRUE);
     MoveWindow(DeleteButton, margin + w2 * 3, row2Top, w2, buttonHeight, TRUE);
-    MoveWindow(LogoutButton, margin + w2 * 4, row2Top, w2, buttonHeight, TRUE);
-    MoveWindow(QuitChatButton, margin + w2 * 5, row2Top,
-               width - margin - (margin + w2 * 5), buttonHeight, TRUE);
+    MoveWindow(LogoutButton, margin + w2 * 4, row2Top,
+               width - margin - (margin + w2 * 4), buttonHeight, TRUE);
 }
 
 static void CreateControls(HWND window)
@@ -909,10 +986,6 @@ static void CreateControls(HWND window)
     ImportTokenButton = AddControl(TEXT("BUTTON"), TEXT("File"),
                                    BS_PUSHBUTTON | WS_TABSTOP,
                                    ID_IMPORT_TOKEN, window);
-    LoginButton = AddControl(TEXT("BUTTON"), TEXT("Login"),
-                             BS_PUSHBUTTON | WS_TABSTOP, ID_LOGIN, window);
-    QuitLoginButton = AddControl(TEXT("BUTTON"), TEXT("Quit"),
-                               BS_PUSHBUTTON | WS_TABSTOP, ID_QUIT_LOGIN, window);
     StatusText = AddControl(TEXT("STATIC"), TEXT(""), SS_LEFT, ID_STATUS, window);
     GuildList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
                           WS_VSCROLL | WS_TABSTOP, ID_GUILDS, window);
@@ -943,8 +1016,6 @@ static void CreateControls(HWND window)
                              WS_TABSTOP, ID_DELETE, window);
     LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON |
                              WS_TABSTOP, ID_LOGOUT, window);
-    QuitChatButton = AddControl(TEXT("BUTTON"), TEXT("Quit"), BS_PUSHBUTTON |
-                              WS_TABSTOP, ID_QUIT_CHAT, window);
 
     std::string loadedProxy = Storage::LoadProxy();
     if (loadedProxy.empty()) loadedProxy = DefaultTlspProxy;
@@ -965,6 +1036,8 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     {
     case WM_CREATE:
         MainWindow = window;
+        HideCloseButton(window);
+        CreateSoftkeyBar(window);
         try { CreateControls(window); }
         catch (const std::string& error)
         {
@@ -974,6 +1047,11 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             return -1;
         }
         return 0;
+
+    case WM_ACTIVATE:
+        if (LOWORD(wParam) != WA_INACTIVE)
+            HideCloseButton(window);
+        break;
 
     case WM_SIZE:
         if (ProxyEdit != 0) Layout(window);
@@ -985,6 +1063,16 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         break;
 
     case WM_COMMAND:
+        if (LOWORD(wParam) == IDM_SOFTKEY_LEFT)
+        {
+            OnLeftSoftkey();
+            return 0;
+        }
+        if (LOWORD(wParam) == IDM_SOFTKEY_RIGHT)
+        {
+            OnRightSoftkey();
+            return 0;
+        }
         if (HIWORD(wParam) == CBN_SELCHANGE && !UpdatingLists)
         {
             if (LOWORD(wParam) == ID_GUILDS)
@@ -1001,9 +1089,6 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             switch (LOWORD(wParam))
             {
             case ID_IMPORT_TOKEN: ImportTokenFromFile(); break;
-            case ID_LOGIN: Login(); break;
-            case ID_QUIT_LOGIN:
-            case ID_QUIT_CHAT: PromptQuit(); break;
             case ID_OLDER:
                 if (!Messages.empty())
                     LoadMessages("before", Messages.front().id, false);
@@ -1031,6 +1116,11 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_DESTROY:
+        if (MenuBarWindow != 0)
+        {
+            DestroyWindow(MenuBarWindow);
+            MenuBarWindow = 0;
+        }
         PostQuitMessage(0);
         return 0;
     }
@@ -1054,7 +1144,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
     int width = GetSystemMetrics(SM_CXSCREEN);
     int height = GetSystemMetrics(SM_CYSCREEN);
     HWND window = CreateWindow(WindowClassName, TEXT("Discofi Native"),
-                               WS_VISIBLE | WS_CAPTION | WS_SYSMENU,
+                               WS_VISIBLE | WS_CAPTION,
                                0, 0, width, height, 0, 0, instance, 0);
     if (window == 0) return 1;
     ShowWindow(window, showCommand);
