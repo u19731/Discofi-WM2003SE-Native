@@ -141,7 +141,7 @@ static WNDPROC OrigMessageListProc = 0;
 static bool UpdatingLists = false;
 static bool InChatView = false;
 static bool MenuOpen = false;
-static bool DialogOpen = false;
+static bool QuittingPrompt = false;
 static bool SendReplyPing = true;
 static bool Use12hTime = false;
 static int MessageLoadCount = 20;
@@ -400,35 +400,26 @@ static void UpdateButtonCursorHighlight(HWND focused)
 
 static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
 {
-    if (DialogOpen) return IDCANCEL;
-    DialogOpen = true;
     CloseActiveMenu();
     SetSoftkeyOverrides(MainWindow, false);
     int result = MessageBox(MainWindow, text, caption, type);
-
-    MSG pending;
-    while (PeekMessage(&pending, 0, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {}
-    while (PeekMessage(&pending, 0, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {}
-
     if (IsWindow(MainWindow))
     {
         SetSoftkeyOverrides(MainWindow, true);
         ForceFullScreenRedraw();
     }
-    DialogOpen = false;
     return result;
 }
 
 static void OnLeftSoftkey()
 {
-    if (DialogOpen) return;
     SetStatus("Exit pressed...");
     PromptQuit();
 }
 
 static void OnRightSoftkey()
 {
-    if (MainWindow == 0 || MenuOpen || DialogOpen) return;
+    if (MainWindow == 0 || MenuOpen) return;
     HMENU menu = CreatePopupMenu();
     if (menu == 0) return;
 
@@ -459,13 +450,12 @@ static void OnRightSoftkey()
 
 static bool InterceptSoftkey(WPARAM key)
 {
-    if (DialogOpen) return true;
-    if (key == VK_APP1 || key == VK_APP2)
+    if (key == VK_TSOFT1 || key == VK_F1 || key == VK_APP1 || key == VK_APP2)
     {
         OnLeftSoftkey();
         return true;
     }
-    if (key == VK_APP3 || key == VK_APP4)
+    if (key == VK_TSOFT2 || key == VK_F2 || key == VK_APP3 || key == VK_APP4)
     {
         OnRightSoftkey();
         return true;
@@ -698,6 +688,18 @@ static void SetSoftkeyOverrides(HWND window, bool enabled)
                     MAKELPARAM(flag, SHMBOF_NODEFAULT | SHMBOF_NOTIFY));
         SendMessage(MenuBarHwnd, SHCMBM_OVERRIDEKEY, VK_TSOFT2,
                     MAKELPARAM(flag, SHMBOF_NODEFAULT | SHMBOF_NOTIFY));
+    }
+
+    if (enabled)
+    {
+        RegisterHotKey(window, ID_SOFT_LEFT, 0, VK_TSOFT1);
+        RegisterHotKey(window, ID_SOFT_RIGHT, 0, VK_TSOFT2);
+        RegisterHotKey(window, ID_HK_LEFT_F1, 0, VK_F1);
+        RegisterHotKey(window, ID_HK_RIGHT_F2, 0, VK_F2);
+    }
+    else
+    {
+        UnregisterSoftkeyHotkeys(window);
     }
 }
 
@@ -1506,9 +1508,11 @@ static void Logout()
 
 static void PromptQuit()
 {
-    if (DialogOpen) return;
+    if (QuittingPrompt) return;
+    QuittingPrompt = true;
     int answer = ShowSystemDialog(TEXT("Quit Discofi Native?"), TEXT("Discofi"),
                                   MB_YESNO | MB_ICONQUESTION);
+    QuittingPrompt = false;
     if (answer == IDYES)
     {
         CloseActiveMenu();
@@ -1702,17 +1706,13 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (LOWORD(wParam) != WA_INACTIVE)
         {
             HideCloseButton(window);
-            if (!DialogOpen)
-            {
-                SetSoftkeyOverrides(window, true);
-                ForceFullScreenRedraw();
-            }
+            SetSoftkeyOverrides(window, true);
+            ForceFullScreenRedraw();
         }
         else
         {
             CloseActiveMenu();
-            if (!DialogOpen)
-                SetSoftkeyOverrides(window, false);
+            SetSoftkeyOverrides(window, false);
         }
         break;
 
@@ -1721,17 +1721,10 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_HOTKEY:
-        if (wParam == VK_TSOFT1 || wParam == VK_F1)
-        {
-            OnLeftSoftkey();
-            return 0;
-        }
-        if (wParam == VK_TSOFT2 || wParam == VK_F2)
-        {
-            OnRightSoftkey();
-            return 0;
-        }
         if (RunCommandId((int)wParam))
+            return 0;
+        if (InterceptSoftkey((WPARAM)LOWORD(lParam)) ||
+            InterceptSoftkey((WPARAM)HIWORD(lParam)))
             return 0;
         break;
 
