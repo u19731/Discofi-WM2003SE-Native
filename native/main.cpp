@@ -30,6 +30,12 @@ type_info::~type_info() {}
 #ifndef VK_APP4
 #define VK_APP4 0xC4
 #endif
+#ifndef I_IMAGENONE
+#define I_IMAGENONE (-2)
+#endif
+#ifndef TBIF_TEXT
+#define TBIF_TEXT 0x00000002
+#endif
 #ifndef SHCMBM_OVERRIDEKEY
 #define SHCMBM_OVERRIDEKEY (WM_USER + 403)
 #endif
@@ -453,12 +459,21 @@ static void OnRightSoftkey()
         AppendMenu(menu, MF_STRING, ID_MENU_LOGOUT, TEXT("Logout"));
     }
 
-    RECT client;
-    GetClientRect(MainWindow, &client);
     POINT pt;
-    pt.x = client.right - 2;
-    pt.y = client.bottom - 22;
-    ClientToScreen(MainWindow, &pt);
+    RECT anchorRect;
+    if (MenuBarHwnd != 0 && GetWindowRect(MenuBarHwnd, &anchorRect))
+    {
+        pt.x = anchorRect.right - 2;
+        pt.y = anchorRect.top - 1;
+    }
+    else
+    {
+        RECT client;
+        GetClientRect(MainWindow, &client);
+        pt.x = client.right - 2;
+        pt.y = client.bottom - 2;
+        ClientToScreen(MainWindow, &pt);
+    }
 
     MenuOpen = true;
     SetStatus("Menu open...");
@@ -723,6 +738,28 @@ static void SetSoftkeyOverrides(HWND window, bool enabled)
     }
 }
 
+static void SetMenuBarButtonLabel(HWND menuBar, int index, int cmdId,
+                                  const TCHAR* text)
+{
+    if (menuBar == 0) return;
+
+    TBBUTTON tb;
+    ZeroMemory(&tb, sizeof(tb));
+    tb.iBitmap = I_IMAGENONE;
+    tb.idCommand = cmdId;
+    tb.fsState = TBSTATE_ENABLED;
+    tb.fsStyle = TBSTYLE_BUTTON | TBSTYLE_AUTOSIZE;
+    tb.iString = (INT_PTR)text;
+    SendMessage(menuBar, TB_INSERTBUTTON, (WPARAM)index, (LPARAM)&tb);
+
+    TBBUTTONINFO tbi;
+    ZeroMemory(&tbi, sizeof(tbi));
+    tbi.cbSize = sizeof(tbi);
+    tbi.dwMask = TBIF_TEXT;
+    tbi.pszText = (LPTSTR)text;
+    SendMessage(menuBar, TB_SETBUTTONINFO, (WPARAM)cmdId, (LPARAM)&tbi);
+}
+
 static void SetupSmartphoneSoftkeys(HWND window)
 {
     if (window == 0) return;
@@ -735,7 +772,11 @@ static void SetupSmartphoneSoftkeys(HWND window)
         mbi.hwndParent = window;
         mbi.dwFlags = SHCMBF_EMPTYBAR;
         if (SHCreateMenuBar(&mbi))
+        {
             MenuBarHwnd = mbi.hwndMB;
+            SetMenuBarButtonLabel(MenuBarHwnd, 0, ID_SOFT_LEFT, TEXT("Exit"));
+            SetMenuBarButtonLabel(MenuBarHwnd, 1, ID_SOFT_RIGHT, TEXT("Menu"));
+        }
     }
 
     SetSoftkeyOverrides(window, true);
@@ -765,6 +806,18 @@ static void UpdateSoftkeys()
 {
     if (MenuBarHwnd != 0)
     {
+        TBBUTTONINFO tbi;
+        ZeroMemory(&tbi, sizeof(tbi));
+        tbi.cbSize = sizeof(tbi);
+        tbi.dwMask = TBIF_TEXT;
+        tbi.pszText = (LPTSTR)TEXT("Exit");
+        SendMessage(MenuBarHwnd, TB_SETBUTTONINFO, (WPARAM)ID_SOFT_LEFT,
+                    (LPARAM)&tbi);
+        tbi.pszText = (LPTSTR)TEXT("Menu");
+        SendMessage(MenuBarHwnd, TB_SETBUTTONINFO, (WPARAM)ID_SOFT_RIGHT,
+                    (LPARAM)&tbi);
+
+        ShowWindow(MenuBarHwnd, SW_SHOW);
         InvalidateRect(MenuBarHwnd, 0, TRUE);
         UpdateWindow(MenuBarHwnd);
     }
@@ -1538,7 +1591,7 @@ static void Layout(HWND window)
     int row = 20;
     int editHeight = 19;
     int buttonHeight = 19;
-    int bottomReserve = 20;
+    int bottomReserve = 2;
 
     int btnW = (width - margin * 2 - 4) / 2;
     MoveWindow(ProxyLabel, margin, 4, width - margin * 2, 16, TRUE);
