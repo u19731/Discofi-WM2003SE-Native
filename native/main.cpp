@@ -141,6 +141,7 @@ static WNDPROC OrigMessageListProc = 0;
 static bool UpdatingLists = false;
 static bool InChatView = false;
 static bool MenuOpen = false;
+static bool DialogOpen = false;
 static bool SendReplyPing = true;
 static bool Use12hTime = false;
 static int MessageLoadCount = 20;
@@ -382,26 +383,35 @@ static void UpdateButtonCursorHighlight(HWND focused)
 
 static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
 {
+    if (DialogOpen) return IDCANCEL;
+    DialogOpen = true;
     CloseActiveMenu();
     SetSoftkeyOverrides(MainWindow, false);
     int result = MessageBox(MainWindow, text, caption, type);
+
+    MSG pending;
+    while (PeekMessage(&pending, 0, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {}
+    while (PeekMessage(&pending, 0, WM_HOTKEY, WM_HOTKEY, PM_REMOVE)) {}
+
     if (IsWindow(MainWindow))
     {
         SetSoftkeyOverrides(MainWindow, true);
         ForceFullScreenRedraw();
     }
+    DialogOpen = false;
     return result;
 }
 
 static void OnLeftSoftkey()
 {
+    if (DialogOpen) return;
     SetStatus("Exit pressed...");
     PromptQuit();
 }
 
 static void OnRightSoftkey()
 {
-    if (MainWindow == 0 || MenuOpen) return;
+    if (MainWindow == 0 || MenuOpen || DialogOpen) return;
     HMENU menu = CreatePopupMenu();
     if (menu == 0) return;
 
@@ -432,12 +442,13 @@ static void OnRightSoftkey()
 
 static bool InterceptSoftkey(WPARAM key)
 {
-    if (key == VK_TSOFT1 || key == VK_F1 || key == VK_APP1 || key == VK_APP2)
+    if (DialogOpen) return true;
+    if (key == VK_APP1 || key == VK_APP2)
     {
         OnLeftSoftkey();
         return true;
     }
-    if (key == VK_TSOFT2 || key == VK_F2 || key == VK_APP3 || key == VK_APP4)
+    if (key == VK_APP3 || key == VK_APP4)
     {
         OnRightSoftkey();
         return true;
@@ -1490,6 +1501,7 @@ static void Logout()
 
 static void PromptQuit()
 {
+    if (DialogOpen) return;
     int answer = ShowSystemDialog(TEXT("Quit Discofi Native?"), TEXT("Discofi"),
                                   MB_YESNO | MB_ICONQUESTION);
     if (answer == IDYES)
@@ -1685,13 +1697,17 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (LOWORD(wParam) != WA_INACTIVE)
         {
             HideCloseButton(window);
-            SetSoftkeyOverrides(window, true);
-            ForceFullScreenRedraw();
+            if (!DialogOpen)
+            {
+                SetSoftkeyOverrides(window, true);
+                ForceFullScreenRedraw();
+            }
         }
         else
         {
             CloseActiveMenu();
-            SetSoftkeyOverrides(window, false);
+            if (!DialogOpen)
+                SetSoftkeyOverrides(window, false);
         }
         break;
 
