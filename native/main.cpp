@@ -103,6 +103,7 @@ static std::vector<Message> Messages;
 static int SelectedChannel = -1;
 
 static void Layout(HWND window);
+static void LoadGuilds();
 static void LoadMessages(const std::string& paginationType,
                          const std::string& anchorId, bool selectNewest);
 static void ImportTokenFromFile();
