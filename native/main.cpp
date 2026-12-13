@@ -283,6 +283,14 @@ static void CreateSoftkeyBar(HWND window)
 static void SetSoftkeyLabel(int buttonIndex, const TCHAR* text, int commandId)
 {
     if (MenuBarWindow == 0) return;
+    int count = (int)SendMessage(MenuBarWindow, TB_BUTTONCOUNT, 0, 0);
+    if (buttonIndex < 0 || buttonIndex >= count) return;
+
+    TBBUTTON btn;
+    ZeroMemory(&btn, sizeof(btn));
+    if (!SendMessage(MenuBarWindow, TB_GETBUTTON, buttonIndex, (LPARAM)&btn))
+        return;
+
     TBBUTTONINFO tbbi;
     ZeroMemory(&tbbi, sizeof(tbbi));
     tbbi.cbSize = sizeof(tbbi);
@@ -290,7 +298,7 @@ static void SetSoftkeyLabel(int buttonIndex, const TCHAR* text, int commandId)
     tbbi.idCommand = commandId;
     tbbi.fsState = TBSTATE_ENABLED;
     tbbi.pszText = (LPTSTR)text;
-    SendMessage(MenuBarWindow, TB_SETBUTTONINFO, buttonIndex, (LPARAM)&tbbi);
+    SendMessage(MenuBarWindow, TB_SETBUTTONINFO, btn.idCommand, (LPARAM)&tbbi);
 }
 
 static void UpdateSoftkeys()
@@ -776,7 +784,13 @@ static void ImportTokenFromFile()
         HANDLE file = CreateFile(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                  0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
         if (file == INVALID_HANDLE_VALUE)
-            throw std::string("Place token in token.txt next to exe.");
+        {
+            SetStatus("token.txt not found next to exe.");
+            MessageBox(MainWindow,
+                       TEXT("Place your token in token.txt next to DiscofiNative.exe."),
+                       TEXT("Import Token"), MB_OK | MB_ICONINFORMATION);
+            return;
+        }
 
         DWORD size = GetFileSize(file, 0);
         if (size == INVALID_FILE_SIZE || size > 4096)
@@ -798,8 +812,16 @@ static void ImportTokenFromFile()
         TString wideToken(Utf8ToWide(token));
         SetWindowText(TokenEdit, wideToken.c_str());
         SetStatus("Imported token from token.txt.");
+        MessageBox(MainWindow, TEXT("Token loaded from token.txt."),
+                   TEXT("Import Token"), MB_OK | MB_ICONINFORMATION);
     }
-    catch (const std::string& error) { SetStatus(error); }
+    catch (const std::string& error)
+    {
+        SetStatus(error);
+        TString errWide(Utf8ToWide(error));
+        MessageBox(MainWindow, errWide.c_str(), TEXT("Discofi"),
+                   MB_OK | MB_ICONERROR);
+    }
 }
 
 static void Login()
@@ -1058,6 +1080,19 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (ProxyEdit != 0) Layout(window);
         return 0;
 
+    case WM_HOTKEY:
+        if (wParam == VK_F1 || LOWORD(lParam) == VK_F1)
+        {
+            OnLeftSoftkey();
+            return 0;
+        }
+        if (wParam == VK_F2 || LOWORD(lParam) == VK_F2)
+        {
+            OnRightSoftkey();
+            return 0;
+        }
+        break;
+
     case WM_KEYDOWN:
         if (HandleSmartphoneKeyDown(wParam))
             return 0;
@@ -1154,8 +1189,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
     MSG message;
     while (GetMessage(&message, 0, 0, 0) > 0)
     {
-        if (message.message == WM_KEYDOWN && HandleSmartphoneKeyDown(message.wParam))
-            continue;
         TranslateMessage(&message);
         DispatchMessage(&message);
     }
