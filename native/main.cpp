@@ -13,10 +13,10 @@ type_info::~type_info() {}
 #endif
 
 #ifndef VK_TSOFT1
-#define VK_TSOFT1 VK_F1
+#define VK_TSOFT1 0x70
 #endif
 #ifndef VK_TSOFT2
-#define VK_TSOFT2 VK_F2
+#define VK_TSOFT2 0x71
 #endif
 
 #include "DiscordApi.hpp"
@@ -407,6 +407,58 @@ static bool IsButtonControl(HWND hwnd)
            hwnd == RightSoftButton;
 }
 
+static bool RunCommandId(int cmdId)
+{
+    switch (cmdId)
+    {
+    case ID_SOFT_LEFT:
+        OnLeftSoftkey();
+        return true;
+    case ID_SOFT_RIGHT:
+        OnRightSoftkey();
+        return true;
+    case ID_IMPORT_TOKEN:
+        ImportTokenFromFile();
+        return true;
+    case ID_OLDER:
+        if (!Messages.empty())
+            LoadMessages("before", Messages.front().id, false);
+        return true;
+    case ID_NEWER:
+        if (!Messages.empty())
+            LoadMessages("after", Messages.back().id, true);
+        return true;
+    case ID_REFRESH:
+        if (SelectedChannel >= 0) LoadMessages("", "", true);
+        else LoadGuilds();
+        return true;
+    case ID_TYPING:
+        SendTypingIndicator();
+        SetStatus("Typing sent.");
+        return true;
+    case ID_SEND:
+        SendChatMessage(false);
+        return true;
+    case ID_REPLY:
+        SendChatMessage(true);
+        return true;
+    case ID_PING:
+        ToggleReplyPing();
+        return true;
+    case ID_EDIT:
+        EditMessage();
+        return true;
+    case ID_DELETE:
+        DeleteMessage();
+        return true;
+    case ID_LOGOUT:
+        Logout();
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool HandleSmartphoneKeyDown(WPARAM key)
 {
     HWND focused = GetFocus();
@@ -429,24 +481,36 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
         return true;
     }
 
-    if (key == VK_RETURN)
+    if (key == VK_RETURN || key == VK_SPACE)
     {
-        if (IsButtonControl(focused))
+        if (focused == LeftSoftButton)
         {
-            SendMessage(focused, BM_CLICK, 0, 0);
+            OnLeftSoftkey();
             return true;
         }
-        if (focused == ProxyEdit || focused == TokenEdit)
+        if (focused == RightSoftButton)
+        {
+            OnRightSoftkey();
+            return true;
+        }
+        if (IsButtonControl(focused))
+        {
+            int ctrlId = GetDlgCtrlID(focused);
+            if (!RunCommandId(ctrlId))
+                SendMessage(focused, BM_CLICK, 0, 0);
+            return true;
+        }
+        if (key == VK_RETURN && (focused == ProxyEdit || focused == TokenEdit))
         {
             Login();
             return true;
         }
-        if (focused == MessageEdit)
+        if (key == VK_RETURN && focused == MessageEdit)
         {
             SendChatMessage(false);
             return true;
         }
-        if (focused == MessageList)
+        if (key == VK_RETURN && focused == MessageList)
         {
             if (MessageEdit && IsWindowVisible(MessageEdit))
                 SetFocus(MessageEdit);
@@ -1134,16 +1198,8 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         break;
 
     case WM_COMMAND:
-        if (LOWORD(wParam) == ID_SOFT_LEFT)
-        {
-            OnLeftSoftkey();
+        if (RunCommandId((int)LOWORD(wParam)))
             return 0;
-        }
-        if (LOWORD(wParam) == ID_SOFT_RIGHT)
-        {
-            OnRightSoftkey();
-            return 0;
-        }
         if (HIWORD(wParam) == CBN_SELCHANGE && !UpdatingLists)
         {
             if (LOWORD(wParam) == ID_GUILDS)
@@ -1154,35 +1210,6 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
                 LoadMessages("", "", true);
             }
             return 0;
-        }
-        if (HIWORD(wParam) == BN_CLICKED)
-        {
-            switch (LOWORD(wParam))
-            {
-            case ID_IMPORT_TOKEN: ImportTokenFromFile(); break;
-            case ID_OLDER:
-                if (!Messages.empty())
-                    LoadMessages("before", Messages.front().id, false);
-                break;
-            case ID_NEWER:
-                if (!Messages.empty())
-                    LoadMessages("after", Messages.back().id, true);
-                break;
-            case ID_REFRESH:
-                if (SelectedChannel >= 0) LoadMessages("", "", true);
-                else LoadGuilds();
-                break;
-            case ID_TYPING:
-                SendTypingIndicator();
-                SetStatus("Typing sent.");
-                break;
-            case ID_SEND: SendChatMessage(false); break;
-            case ID_REPLY: SendChatMessage(true); break;
-            case ID_PING: ToggleReplyPing(); break;
-            case ID_EDIT: EditMessage(); break;
-            case ID_DELETE: DeleteMessage(); break;
-            case ID_LOGOUT: Logout(); break;
-            }
         }
         return 0;
 
