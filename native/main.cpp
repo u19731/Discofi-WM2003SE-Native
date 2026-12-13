@@ -30,6 +30,15 @@ type_info::~type_info() {}
 #ifndef VK_APP4
 #define VK_APP4 0xC4
 #endif
+#ifndef SHCMBM_OVERRIDEKEY
+#define SHCMBM_OVERRIDEKEY (WM_USER + 403)
+#endif
+#ifndef SHMBOF_NODEFAULT
+#define SHMBOF_NODEFAULT 0x00000001
+#endif
+#ifndef SHMBOF_NOTIFY
+#define SHMBOF_NOTIFY 0x00000002
+#endif
 
 #include "DiscordApi.hpp"
 #include "Storage.hpp"
@@ -96,6 +105,7 @@ static const char* DefaultTlspProxy = "http://127.0.0.1:80";
 
 static HINSTANCE AppInstance;
 static HWND MainWindow;
+static HWND MenuBarHwnd = 0;
 static HWND LeftSoftButton;
 static HWND RightSoftButton;
 static HWND ProxyLabel;
@@ -130,6 +140,7 @@ static WNDPROC OrigMessageListProc = 0;
 
 static bool UpdatingLists = false;
 static bool InChatView = false;
+static bool MenuOpen = false;
 static bool SendReplyPing = true;
 static bool Use12hTime = false;
 static int MessageLoadCount = 20;
@@ -166,6 +177,11 @@ static void OnRightSoftkey();
 static bool InterceptSoftkey(WPARAM key);
 static bool RunCommandId(int cmdId);
 static bool HandleSmartphoneKeyDown(WPARAM key);
+static void UnregisterSoftkeyHotkeys(HWND window);
+static void SetSoftkeyOverrides(HWND window, bool enabled);
+static void SetupSmartphoneSoftkeys(HWND window);
+static void CleanupSmartphoneSoftkeys(HWND window);
+static void CloseActiveMenu();
 
 static TString Utf8ToWide(const std::string& input)
 {
@@ -363,6 +379,19 @@ static void UpdateButtonCursorHighlight(HWND focused)
     }
 }
 
+static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
+{
+    CloseActiveMenu();
+    SetSoftkeyOverrides(MainWindow, false);
+    int result = MessageBox(MainWindow, text, caption, type);
+    if (IsWindow(MainWindow))
+    {
+        SetSoftkeyOverrides(MainWindow, true);
+        UpdateSoftkeys();
+    }
+    return result;
+}
+
 static void OnLeftSoftkey()
 {
     SetStatus("Exit pressed...");
@@ -371,7 +400,7 @@ static void OnLeftSoftkey()
 
 static void OnRightSoftkey()
 {
-    if (MainWindow == 0) return;
+    if (MainWindow == 0 || MenuOpen) return;
     HMENU menu = CreatePopupMenu();
     if (menu == 0) return;
 
@@ -391,10 +420,13 @@ static void OnRightSoftkey()
     pt.y = client.bottom - 22;
     ClientToScreen(MainWindow, &pt);
 
+    MenuOpen = true;
     SetStatus("Menu open...");
     TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
                    pt.x, pt.y, 0, MainWindow, 0);
+    MenuOpen = false;
     DestroyMenu(menu);
+    UpdateSoftkeys();
 }
 
 static bool InterceptSoftkey(WPARAM key)
@@ -441,16 +473,20 @@ static bool RunCommandId(int cmdId)
         OnRightSoftkey();
         return true;
     case ID_MENU_PREFS:
+        MenuOpen = false;
         ShowPreferences();
         return true;
     case ID_MENU_ABOUT:
+        MenuOpen = false;
         ShowAbout();
         return true;
     case ID_MENU_REFRESH:
+        MenuOpen = false;
         if (SelectedChannel >= 0) LoadMessages("", "", true);
         else LoadGuilds();
         return true;
     case ID_MENU_LOGOUT:
+        MenuOpen = false;
         Logout();
         return true;
     case ID_LOGIN:
@@ -613,15 +649,6 @@ static void HideCloseButton(HWND window)
         SHDoneButton(window, SHDB_HIDE);
 }
 
-static void RegisterSoftkeyHotkeys(HWND window)
-{
-    if (window == 0) return;
-    RegisterHotKey(window, ID_SOFT_LEFT, 0, VK_TSOFT1);
-    RegisterHotKey(window, ID_SOFT_RIGHT, 0, VK_TSOFT2);
-    RegisterHotKey(window, ID_HK_LEFT_F1, 0, VK_F1);
-    RegisterHotKey(window, ID_HK_RIGHT_F2, 0, VK_F2);
-}
-
 static void UnregisterSoftkeyHotkeys(HWND window)
 {
     if (window == 0) return;
@@ -631,18 +658,89 @@ static void UnregisterSoftkeyHotkeys(HWND window)
     UnregisterHotKey(window, ID_HK_RIGHT_F2);
 }
 
+static void SetSoftkeyOverrides(HWND window, bool enabled)
+{
+    if (window == 0) return;
+
+    if (MenuBarHwnd != 0)
+    {
+        DWORD flag = enabled ? (SHMBOF_NODEFAULT | SHMBOF_NOTIFY) : 0;
+        SendMessage(MenuBarHwnd, SHCMBM_OVERRIDEKEY, VK_TSOFT1,
+                    MAKELPARAM(flag, SHMBOF_NODEFAULT | SHMBOF_NOTIFY));
+        SendMessage(MenuBarHwnd, SHCMBM_OVERRIDEKEY, VK_TSOFT2,
+                    MAKELPARAM(flag, SHMBOF_NODEFAULT | SHMBOF_NOTIFY));
+    }
+
+    if (enabled)
+    {
+        RegisterHotKey(window, ID_SOFT_LEFT, 0, VK_TSOFT1);
+        RegisterHotKey(window, ID_SOFT_RIGHT, 0, VK_TSOFT2);
+        RegisterHotKey(window, ID_HK_LEFT_F1, 0, VK_F1);
+        RegisterHotKey(window, ID_HK_RIGHT_F2, 0, VK_F2);
+    }
+    else
+    {
+        UnregisterSoftkeyHotkeys(window);
+    }
+}
+
+static void SetupSmartphoneSoftkeys(HWND window)
+{
+    if (window == 0) return;
+
+    if (MenuBarHwnd == 0)
+    {
+        SHMENUBARINFO mbi;
+        ZeroMemory(&mbi, sizeof(mbi));
+        mbi.cbSize = sizeof(mbi);
+        mbi.hwndParent = window;
+        mbi.dwFlags = SHCMBF_EMPTYBAR;
+        if (SHCreateMenuBar(&mbi))
+            MenuBarHwnd = mbi.hwndMB;
+    }
+
+    SetSoftkeyOverrides(window, true);
+}
+
+static void CleanupSmartphoneSoftkeys(HWND window)
+{
+    SetSoftkeyOverrides(window, false);
+    if (MenuBarHwnd != 0)
+    {
+        DestroyWindow(MenuBarHwnd);
+        MenuBarHwnd = 0;
+    }
+}
+
+static void CloseActiveMenu()
+{
+    if (MenuOpen && MainWindow != 0)
+    {
+        SendMessage(MainWindow, WM_CANCELMODE, 0, 0);
+        MenuOpen = false;
+    }
+}
+
 static void UpdateSoftkeys()
 {
     if (LeftSoftButton != 0)
+    {
         SetWindowText(LeftSoftButton, TEXT("Exit"));
+        ShowWindow(LeftSoftButton, SW_SHOW);
+        InvalidateRect(LeftSoftButton, 0, TRUE);
+    }
     if (RightSoftButton != 0)
+    {
         SetWindowText(RightSoftButton, TEXT("Menu"));
+        ShowWindow(RightSoftButton, SW_SHOW);
+        InvalidateRect(RightSoftButton, 0, TRUE);
+    }
 }
 
 static void BuildFocusOrder(std::vector<HWND>& out)
 {
     out.clear();
-    HWND candidates[17];
+    HWND candidates[15];
     int count = 0;
 
     if (!InChatView)
@@ -651,8 +749,6 @@ static void BuildFocusOrder(std::vector<HWND>& out)
         candidates[count++] = TokenEdit;
         candidates[count++] = ImportTokenButton;
         candidates[count++] = LoginButton;
-        candidates[count++] = LeftSoftButton;
-        candidates[count++] = RightSoftButton;
     }
     else
     {
@@ -670,8 +766,6 @@ static void BuildFocusOrder(std::vector<HWND>& out)
         candidates[count++] = EditButton;
         candidates[count++] = DeleteButton;
         candidates[count++] = LogoutButton;
-        candidates[count++] = LeftSoftButton;
-        candidates[count++] = RightSoftButton;
     }
 
     int i = 0;
@@ -729,17 +823,8 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
 
     if (key == VK_RETURN || key == VK_SPACE)
     {
-        if (focused == LeftSoftButton)
-        {
-            OnLeftSoftkey();
-            return true;
-        }
-        if (focused == RightSoftButton)
-        {
-            OnRightSoftkey();
-            return true;
-        }
-        if (IsButtonControl(focused))
+        if (IsButtonControl(focused) &&
+            focused != LeftSoftButton && focused != RightSoftButton)
         {
             int ctrlId = GetDlgCtrlID(focused);
             if (!RunCommandId(ctrlId))
@@ -1136,15 +1221,13 @@ static void ToggleReplyPing()
 
 static void ShowPreferences()
 {
-    int res = MessageBox(
-        MainWindow,
+    int res = ShowSystemDialog(
         TEXT("Toggle 12-hour time format?\r\n(Yes = 12h AM/PM, No = 24h)"),
         TEXT("Preferences - Time Format"),
         MB_YESNO | MB_ICONQUESTION);
     Use12hTime = (res == IDYES);
 
-    res = MessageBox(
-        MainWindow,
+    res = ShowSystemDialog(
         TEXT("Send typing indicator when sending messages?"),
         TEXT("Preferences - Typing"),
         MB_YESNO | MB_ICONQUESTION);
@@ -1169,8 +1252,7 @@ static void ShowPreferences()
 
 static void ShowAbout()
 {
-    MessageBox(
-        MainWindow,
+    ShowSystemDialog(
         TEXT("Discofi Native\r\nWM2003SE / Smartphone\r\nBased on gtrxac Discord client"),
         TEXT("About Discofi"),
         MB_OK | MB_ICONINFORMATION);
@@ -1187,9 +1269,9 @@ static void ImportTokenFromFile()
         if (file == INVALID_HANDLE_VALUE)
         {
             SetStatus("token.txt not found next to exe.");
-            MessageBox(MainWindow,
-                       TEXT("Place your token in token.txt next to DiscofiNative.exe."),
-                       TEXT("Import Token"), MB_OK | MB_ICONINFORMATION);
+            ShowSystemDialog(
+                TEXT("Place your token in token.txt next to DiscofiNative.exe."),
+                TEXT("Import Token"), MB_OK | MB_ICONINFORMATION);
             return;
         }
 
@@ -1213,15 +1295,15 @@ static void ImportTokenFromFile()
         TString wideToken(Utf8ToWide(token));
         SetWindowText(TokenEdit, wideToken.c_str());
         SetStatus("Imported token from token.txt.");
-        MessageBox(MainWindow, TEXT("Token loaded from token.txt."),
-                   TEXT("Import Token"), MB_OK | MB_ICONINFORMATION);
+        ShowSystemDialog(TEXT("Token loaded from token.txt."),
+                         TEXT("Import Token"), MB_OK | MB_ICONINFORMATION);
     }
     catch (const std::string& error)
     {
         SetStatus(error);
         TString errWide(Utf8ToWide(error));
-        MessageBox(MainWindow, errWide.c_str(), TEXT("Discofi"),
-                   MB_OK | MB_ICONERROR);
+        ShowSystemDialog(errWide.c_str(), TEXT("Discofi"),
+                         MB_OK | MB_ICONERROR);
     }
 }
 
@@ -1240,8 +1322,8 @@ static void ShowLoginError(const std::string& reason)
     std::string formatted = FormatApiLoginError(reason);
     SetStatus("Login fail: " + formatted);
     TString wideMsg(Utf8ToWide(formatted));
-    MessageBox(MainWindow, wideMsg.c_str(), TEXT("Login Failed"),
-               MB_OK | MB_ICONERROR);
+    ShowSystemDialog(wideMsg.c_str(), TEXT("Login Failed"),
+                     MB_OK | MB_ICONERROR);
 }
 
 static std::string FetchLoggedInUserLabel(const JsonValue& me)
@@ -1365,8 +1447,8 @@ static void DeleteMessage()
         if (selected == LB_ERR || SelectedChannel < 0 ||
             (size_t)selected >= Messages.size())
             throw std::string("Select a message to delete.");
-        if (MessageBox(MainWindow, TEXT("Delete the selected message?"),
-                       TEXT("Discofi"), MB_YESNO | MB_ICONQUESTION) != IDYES)
+        if (ShowSystemDialog(TEXT("Delete the selected message?"),
+                             TEXT("Discofi"), MB_YESNO | MB_ICONQUESTION) != IDYES)
             return;
         const Channel& channel = Channels[SelectedChannel];
         DiscordApi(CurrentProxy, CurrentToken).Delete(
@@ -1379,8 +1461,8 @@ static void DeleteMessage()
 
 static void Logout()
 {
-    if (MessageBox(MainWindow, TEXT("Remove the saved token?"), TEXT("Discofi"),
-                   MB_YESNO | MB_ICONQUESTION) != IDYES)
+    if (ShowSystemDialog(TEXT("Remove the saved token?"), TEXT("Discofi"),
+                         MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
     try
     {
@@ -1395,9 +1477,12 @@ static void Logout()
 
 static void PromptQuit()
 {
-    if (MessageBox(MainWindow, TEXT("Quit Discofi Native?"), TEXT("Discofi"),
-                   MB_YESNO | MB_ICONQUESTION) == IDYES)
+    int answer = ShowSystemDialog(TEXT("Quit Discofi Native?"), TEXT("Discofi"),
+                                  MB_YESNO | MB_ICONQUESTION);
+    if (answer == IDYES)
     {
+        CloseActiveMenu();
+        CleanupSmartphoneSoftkeys(MainWindow);
         DestroyWindow(MainWindow);
     }
 }
@@ -1517,10 +1602,10 @@ static void CreateControls(HWND window)
                              WS_TABSTOP, ID_DELETE, window);
     LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON |
                              WS_TABSTOP, ID_LOGOUT, window);
-    LeftSoftButton = AddControl(TEXT("BUTTON"), TEXT("Exit"), BS_PUSHBUTTON |
-                                WS_TABSTOP, ID_SOFT_LEFT, window);
-    RightSoftButton = AddControl(TEXT("BUTTON"), TEXT("Menu"), BS_PUSHBUTTON |
-                                 WS_TABSTOP, ID_SOFT_RIGHT, window);
+    LeftSoftButton = AddControl(TEXT("BUTTON"), TEXT("Exit"), BS_PUSHBUTTON,
+                                ID_SOFT_LEFT, window);
+    RightSoftButton = AddControl(TEXT("BUTTON"), TEXT("Menu"), BS_PUSHBUTTON,
+                                 ID_SOFT_RIGHT, window);
 
     AttachButtonSubclass(ImportTokenButton);
     AttachButtonSubclass(LoginButton);
@@ -1571,14 +1656,14 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_CREATE:
         MainWindow = window;
         HideCloseButton(window);
-        RegisterSoftkeyHotkeys(window);
+        SetupSmartphoneSoftkeys(window);
         try { CreateControls(window); }
         catch (const std::string& error)
         {
-            UnregisterSoftkeyHotkeys(window);
+            CleanupSmartphoneSoftkeys(window);
             TString errWide(Utf8ToWide(error));
-            MessageBox(window, errWide.c_str(), TEXT("Discofi"),
-                       MB_OK | MB_ICONERROR);
+            ShowSystemDialog(errWide.c_str(), TEXT("Discofi"),
+                             MB_OK | MB_ICONERROR);
             return -1;
         }
         return 0;
@@ -1587,7 +1672,13 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (LOWORD(wParam) != WA_INACTIVE)
         {
             HideCloseButton(window);
-            RegisterSoftkeyHotkeys(window);
+            SetSoftkeyOverrides(window, true);
+            UpdateSoftkeys();
+        }
+        else
+        {
+            CloseActiveMenu();
+            SetSoftkeyOverrides(window, false);
         }
         break;
 
@@ -1598,7 +1689,8 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_HOTKEY:
         if (RunCommandId((int)wParam))
             return 0;
-        if (InterceptSoftkey((WPARAM)HIWORD(lParam)))
+        if (InterceptSoftkey((WPARAM)LOWORD(lParam)) ||
+            InterceptSoftkey((WPARAM)HIWORD(lParam)))
             return 0;
         break;
 
@@ -1625,7 +1717,8 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_DESTROY:
-        UnregisterSoftkeyHotkeys(window);
+        CloseActiveMenu();
+        CleanupSmartphoneSoftkeys(window);
         PostQuitMessage(0);
         return 0;
     }
