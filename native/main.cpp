@@ -312,6 +312,18 @@ static void HideCloseButton(HWND window)
         SHDoneButton(window, SHDB_HIDE);
 }
 
+static int AddToolbarString(HWND toolbar, const TCHAR* text)
+{
+    if (toolbar == 0) return -1;
+    TCHAR buf[32];
+    int len = _tcslen(text);
+    if (len >= 30) len = 29;
+    _tcsncpy(buf, text, len);
+    buf[len] = 0;
+    buf[len + 1] = 0;
+    return (int)SendMessage(toolbar, TB_ADDSTRING, 0, (LPARAM)buf);
+}
+
 static void CreateSoftkeyBar(HWND window)
 {
     SHMENUBARINFO mbi;
@@ -325,13 +337,16 @@ static void CreateSoftkeyBar(HWND window)
 
     MenuBarWindow = mbi.hwndMB;
 
+    int loginIdx = AddToolbarString(MenuBarWindow, TEXT("Login"));
+    int exitIdx = AddToolbarString(MenuBarWindow, TEXT("Exit"));
+
     TBBUTTON leftBtn;
     ZeroMemory(&leftBtn, sizeof(leftBtn));
     leftBtn.iBitmap = I_IMAGENONE;
     leftBtn.idCommand = IDM_SOFTKEY_LEFT;
     leftBtn.fsState = TBSTATE_ENABLED;
     leftBtn.fsStyle = TBSTYLE_BUTTON | TBSTYLE_AUTOSIZE;
-    leftBtn.iString = (INT_PTR)TEXT("Login");
+    leftBtn.iString = loginIdx;
     SendMessage(MenuBarWindow, TB_INSERTBUTTON, 0, (LPARAM)&leftBtn);
 
     TBBUTTON rightBtn;
@@ -340,13 +355,18 @@ static void CreateSoftkeyBar(HWND window)
     rightBtn.idCommand = IDM_SOFTKEY_RIGHT;
     rightBtn.fsState = TBSTATE_ENABLED;
     rightBtn.fsStyle = TBSTYLE_BUTTON | TBSTYLE_AUTOSIZE;
-    rightBtn.iString = (INT_PTR)TEXT("Quit");
+    rightBtn.iString = exitIdx;
     SendMessage(MenuBarWindow, TB_INSERTBUTTON, 1, (LPARAM)&rightBtn);
+
+    SendMessage(MenuBarWindow, TB_AUTOSIZE, 0, 0);
 }
 
 static void SetSoftkeyLabel(int commandId, const TCHAR* text)
 {
     if (MenuBarWindow == 0) return;
+    int strIdx = AddToolbarString(MenuBarWindow, text);
+    if (strIdx < 0) return;
+
     TBBUTTONINFO tbbi;
     ZeroMemory(&tbbi, sizeof(tbbi));
     tbbi.cbSize = sizeof(tbbi);
@@ -354,6 +374,7 @@ static void SetSoftkeyLabel(int commandId, const TCHAR* text)
     tbbi.fsState = TBSTATE_ENABLED;
     tbbi.pszText = (LPTSTR)text;
     SendMessage(MenuBarWindow, TB_SETBUTTONINFO, commandId, (LPARAM)&tbbi);
+    SendMessage(MenuBarWindow, TB_AUTOSIZE, 0, 0);
 }
 
 static void UpdateSoftkeys()
@@ -361,12 +382,12 @@ static void UpdateSoftkeys()
     if (!InChatView)
     {
         SetSoftkeyLabel(IDM_SOFTKEY_LEFT, TEXT("Login"));
-        SetSoftkeyLabel(IDM_SOFTKEY_RIGHT, TEXT("Quit"));
+        SetSoftkeyLabel(IDM_SOFTKEY_RIGHT, TEXT("Exit"));
     }
     else
     {
         SetSoftkeyLabel(IDM_SOFTKEY_LEFT, TEXT("Ref"));
-        SetSoftkeyLabel(IDM_SOFTKEY_RIGHT, TEXT("Quit"));
+        SetSoftkeyLabel(IDM_SOFTKEY_RIGHT, TEXT("Exit"));
     }
 }
 
@@ -558,7 +579,7 @@ static void ShowLogin()
     ShowWindow(LogoutButton, SW_HIDE);
 
     UpdateSoftkeys();
-    SetStatus("TLSP: 127.0.0.1:80 | LSK Login, RSK Quit.");
+    SetStatus("TLSP: 127.0.0.1:80 | LSK Login, RSK Exit.");
     if (ProxyEdit) SetFocus(ProxyEdit);
 }
 
@@ -1143,12 +1164,12 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_HOTKEY:
-        if (wParam == VK_F1 || LOWORD(lParam) == VK_F1)
+        if (wParam == VK_F1 || LOWORD(lParam) == VK_F1 || wParam == IDM_SOFTKEY_LEFT)
         {
             OnLeftSoftkey();
             return 0;
         }
-        if (wParam == VK_F2 || LOWORD(lParam) == VK_F2)
+        if (wParam == VK_F2 || LOWORD(lParam) == VK_F2 || wParam == IDM_SOFTKEY_RIGHT)
         {
             OnRightSoftkey();
             return 0;
@@ -1161,12 +1182,14 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         break;
 
     case WM_COMMAND:
-        if (LOWORD(wParam) == IDM_SOFTKEY_LEFT)
+        if (LOWORD(wParam) == IDM_SOFTKEY_LEFT ||
+            ((HWND)lParam == MenuBarWindow && LOWORD(wParam) == 0))
         {
             OnLeftSoftkey();
             return 0;
         }
-        if (LOWORD(wParam) == IDM_SOFTKEY_RIGHT)
+        if (LOWORD(wParam) == IDM_SOFTKEY_RIGHT ||
+            ((HWND)lParam == MenuBarWindow && LOWORD(wParam) == 1))
         {
             OnRightSoftkey();
             return 0;
