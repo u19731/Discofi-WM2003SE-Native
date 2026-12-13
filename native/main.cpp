@@ -170,6 +170,7 @@ static void ShowAbout();
 static void Logout();
 static void PromptQuit();
 static void UpdateSoftkeys();
+static void ForceFullScreenRedraw();
 static void UpdateButtonCursorHighlight(HWND focused);
 static void CycleFocus(BOOL previous);
 static void OnLeftSoftkey();
@@ -387,7 +388,7 @@ static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
     if (IsWindow(MainWindow))
     {
         SetSoftkeyOverrides(MainWindow, true);
-        UpdateSoftkeys();
+        ForceFullScreenRedraw();
     }
     return result;
 }
@@ -700,6 +701,7 @@ static void SetupSmartphoneSoftkeys(HWND window)
     }
 
     SetSoftkeyOverrides(window, true);
+    UpdateSoftkeys();
 }
 
 static void CleanupSmartphoneSoftkeys(HWND window)
@@ -728,13 +730,24 @@ static void UpdateSoftkeys()
         SetWindowText(LeftSoftButton, TEXT("Exit"));
         ShowWindow(LeftSoftButton, SW_SHOW);
         InvalidateRect(LeftSoftButton, 0, TRUE);
+        UpdateWindow(LeftSoftButton);
     }
     if (RightSoftButton != 0)
     {
         SetWindowText(RightSoftButton, TEXT("Menu"));
         ShowWindow(RightSoftButton, SW_SHOW);
         InvalidateRect(RightSoftButton, 0, TRUE);
+        UpdateWindow(RightSoftButton);
     }
+}
+
+static void ForceFullScreenRedraw()
+{
+    if (MainWindow == 0 || !IsWindow(MainWindow)) return;
+    Layout(MainWindow);
+    UpdateSoftkeys();
+    RedrawWindow(MainWindow, 0, 0,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 static void BuildFocusOrder(std::vector<HWND>& out)
@@ -1589,170 +1602,4 @@ static void CreateControls(HWND window)
     RefreshButton = AddControl(TEXT("BUTTON"), TEXT("Ref"), BS_PUSHBUTTON |
                               WS_TABSTOP, ID_REFRESH, window);
     TypingButton = AddControl(TEXT("BUTTON"), TEXT("Typ"), BS_PUSHBUTTON |
-                              WS_TABSTOP, ID_TYPING, window);
-    SendButton = AddControl(TEXT("BUTTON"), TEXT("Send"), BS_PUSHBUTTON |
-                           WS_TABSTOP, ID_SEND, window);
-    ReplyButton = AddControl(TEXT("BUTTON"), TEXT("Rpl"), BS_PUSHBUTTON |
-                            WS_TABSTOP, ID_REPLY, window);
-    PingButton = AddControl(TEXT("BUTTON"), TEXT("P:On"), BS_PUSHBUTTON |
-                           WS_TABSTOP, ID_PING, window);
-    EditButton = AddControl(TEXT("BUTTON"), TEXT("Edit"), BS_PUSHBUTTON |
-                           WS_TABSTOP, ID_EDIT, window);
-    DeleteButton = AddControl(TEXT("BUTTON"), TEXT("Del"), BS_PUSHBUTTON |
-                             WS_TABSTOP, ID_DELETE, window);
-    LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON |
-                             WS_TABSTOP, ID_LOGOUT, window);
-    LeftSoftButton = AddControl(TEXT("BUTTON"), TEXT("Exit"), BS_PUSHBUTTON,
-                                ID_SOFT_LEFT, window);
-    RightSoftButton = AddControl(TEXT("BUTTON"), TEXT("Menu"), BS_PUSHBUTTON,
-                                 ID_SOFT_RIGHT, window);
-
-    AttachButtonSubclass(ImportTokenButton);
-    AttachButtonSubclass(LoginButton);
-    AttachButtonSubclass(OlderButton);
-    AttachButtonSubclass(NewerButton);
-    AttachButtonSubclass(RefreshButton);
-    AttachButtonSubclass(TypingButton);
-    AttachButtonSubclass(SendButton);
-    AttachButtonSubclass(ReplyButton);
-    AttachButtonSubclass(PingButton);
-    AttachButtonSubclass(EditButton);
-    AttachButtonSubclass(DeleteButton);
-    AttachButtonSubclass(LogoutButton);
-    AttachButtonSubclass(LeftSoftButton);
-    AttachButtonSubclass(RightSoftButton);
-
-    OrigProxyEditProc = (WNDPROC)SetWindowLong(ProxyEdit, GWL_WNDPROC,
-                                               (LONG)EditSubclassProc);
-    OrigTokenEditProc = (WNDPROC)SetWindowLong(TokenEdit, GWL_WNDPROC,
-                                               (LONG)EditSubclassProc);
-    OrigMessageEditProc = (WNDPROC)SetWindowLong(MessageEdit, GWL_WNDPROC,
-                                                 (LONG)EditSubclassProc);
-
-    OrigGuildListProc = (WNDPROC)SetWindowLong(GuildList, GWL_WNDPROC,
-                                               (LONG)ListSubclassProc);
-    OrigChannelListProc = (WNDPROC)SetWindowLong(ChannelList, GWL_WNDPROC,
-                                                 (LONG)ListSubclassProc);
-    OrigMessageListProc = (WNDPROC)SetWindowLong(MessageList, GWL_WNDPROC,
-                                                 (LONG)ListSubclassProc);
-
-    std::string loadedProxy = Storage::LoadProxy();
-    if (loadedProxy.empty()) loadedProxy = DefaultTlspProxy;
-    CurrentProxy = loadedProxy;
-
-    TString proxy(Utf8ToWide(CurrentProxy));
-    TString token(Utf8ToWide(Storage::LoadToken()));
-    SetWindowText(ProxyEdit, proxy.c_str());
-    SetWindowText(TokenEdit, token.c_str());
-    Layout(window);
-    ShowLogin();
-}
-
-static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
-                                        WPARAM wParam, LPARAM lParam)
-{
-    switch (message)
-    {
-    case WM_CREATE:
-        MainWindow = window;
-        HideCloseButton(window);
-        SetupSmartphoneSoftkeys(window);
-        try { CreateControls(window); }
-        catch (const std::string& error)
-        {
-            CleanupSmartphoneSoftkeys(window);
-            TString errWide(Utf8ToWide(error));
-            ShowSystemDialog(errWide.c_str(), TEXT("Discofi"),
-                             MB_OK | MB_ICONERROR);
-            return -1;
-        }
-        return 0;
-
-    case WM_ACTIVATE:
-        if (LOWORD(wParam) != WA_INACTIVE)
-        {
-            HideCloseButton(window);
-            SetSoftkeyOverrides(window, true);
-            UpdateSoftkeys();
-        }
-        else
-        {
-            CloseActiveMenu();
-            SetSoftkeyOverrides(window, false);
-        }
-        break;
-
-    case WM_SIZE:
-        if (ProxyEdit != 0) Layout(window);
-        return 0;
-
-    case WM_HOTKEY:
-        if (RunCommandId((int)wParam))
-            return 0;
-        if (InterceptSoftkey((WPARAM)LOWORD(lParam)) ||
-            InterceptSoftkey((WPARAM)HIWORD(lParam)))
-            return 0;
-        break;
-
-    case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
-        if (HandleSmartphoneKeyDown(wParam))
-            return 0;
-        break;
-
-    case WM_COMMAND:
-        if (RunCommandId((int)LOWORD(wParam)))
-            return 0;
-        if (HIWORD(wParam) == CBN_SELCHANGE && !UpdatingLists)
-        {
-            if (LOWORD(wParam) == ID_GUILDS)
-                LoadChannels((int)SendMessage(GuildList, CB_GETCURSEL, 0, 0));
-            else if (LOWORD(wParam) == ID_CHANNELS)
-            {
-                SelectedChannel = (int)SendMessage(ChannelList, CB_GETCURSEL, 0, 0);
-                LoadMessages("", "", true);
-            }
-            return 0;
-        }
-        return 0;
-
-    case WM_DESTROY:
-        CloseActiveMenu();
-        CleanupSmartphoneSoftkeys(window);
-        PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProc(window, message, wParam, lParam);
-}
-
-int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
-{
-    AppInstance = instance;
-    WNDCLASS windowClass;
-    ZeroMemory(&windowClass, sizeof(windowClass));
-    windowClass.style = CS_HREDRAW | CS_VREDRAW;
-    windowClass.lpfnWndProc = WindowProcedure;
-    windowClass.hInstance = instance;
-    windowClass.hCursor = LoadCursor(0, IDC_ARROW);
-    windowClass.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    windowClass.lpszClassName = WindowClassName;
-    if (!RegisterClass(&windowClass))
-        return 1;
-
-    int width = GetSystemMetrics(SM_CXSCREEN);
-    int height = GetSystemMetrics(SM_CYSCREEN);
-    HWND window = CreateWindow(WindowClassName, TEXT("Discofi Native"),
-                               WS_VISIBLE | WS_CAPTION,
-                               0, 0, width, height, 0, 0, instance, 0);
-    if (window == 0) return 1;
-    ShowWindow(window, showCommand);
-    UpdateWindow(window);
-
-    MSG message;
-    while (GetMessage(&message, 0, 0, 0) > 0)
-    {
-        TranslateMessage(&message);
-        DispatchMessage(&message);
-    }
-    return (int)message.wParam;
-}
+              ... (7 KB left)
