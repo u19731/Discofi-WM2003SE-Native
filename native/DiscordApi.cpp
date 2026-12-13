@@ -136,16 +136,27 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
 
     SOCKET socketHandle = INVALID_SOCKET;
     std::string response;
-    try
-    {
-        hostent* resolved = gethostbyname(host.c_str());
-        if (resolved == 0 || resolved->h_addr_list == 0 || resolved->h_addr_list[0] == 0)
-            throw std::string("Could not resolve the proxy host.");
+    bool failed = false;
+    std::string failMessage;
 
+    hostent* resolved = gethostbyname(host.c_str());
+    if (resolved == 0 || resolved->h_addr_list == 0 || resolved->h_addr_list[0] == 0)
+    {
+        failed = true;
+        failMessage = "Could not resolve the proxy host.";
+    }
+    else
+    {
         socketHandle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (socketHandle == INVALID_SOCKET)
-            throw std::string("Could not create a TCP socket.");
+        {
+            failed = true;
+            failMessage = "Could not create a TCP socket.";
+        }
+    }
 
+    if (!failed)
+    {
         int timeout = 30000;
         setsockopt(socketHandle, SOL_SOCKET, SO_RCVTIMEO,
                    (const char*)&timeout, sizeof(timeout));
@@ -158,38 +169,56 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
         address.sin_port = htons((u_short)port);
         memcpy(&address.sin_addr, resolved->h_addr_list[0], resolved->h_length);
         if (connect(socketHandle, (sockaddr*)&address, sizeof(address)) == SOCKET_ERROR)
-            throw std::string("Could not connect to the tlsp proxy.");
+        {
+            failed = true;
+            failMessage = "Could not connect to the tlsp proxy.";
+        }
+    }
 
+    if (!failed)
+    {
         size_t sent = 0;
         while (sent < request.size())
         {
             int amount = send(socketHandle, request.data() + sent,
                              (int)(request.size() - sent), 0);
             if (amount == SOCKET_ERROR || amount == 0)
-                throw std::string("Could not send the HTTP request to the proxy.");
+            {
+                failed = true;
+                failMessage = "Could not send the HTTP request to the proxy.";
+                break;
+            }
             sent += amount;
         }
+    }
 
+    if (!failed)
+    {
         char buffer[2048];
         for (;;)
         {
             int amount = recv(socketHandle, buffer, sizeof(buffer), 0);
             if (amount == 0) break;
             if (amount == SOCKET_ERROR)
-                throw std::string("The HTTP response from the proxy was interrupted or timed out.");
+            {
+                failed = true;
+                failMessage = "The HTTP response from the proxy was interrupted or timed out.";
+                break;
+            }
             if (response.size() + amount > 1024 * 1024)
-                throw std::string("The HTTP response exceeded the 1 MB safety limit.");
+            {
+                failed = true;
+                failMessage = "The HTTP response exceeded the 1 MB safety limit.";
+                break;
+            }
             response.append(buffer, amount);
         }
     }
-    catch (...)
-    {
-        if (socketHandle != INVALID_SOCKET) closesocket(socketHandle);
-        WSACleanup();
-        throw;
-    }
+
     if (socketHandle != INVALID_SOCKET) closesocket(socketHandle);
     WSACleanup();
+
+    if (failed) throw failMessage;
 
     int headerEnd = FindHeaderEnd(response);
     if (headerEnd < 0) throw std::string("The proxy returned an invalid HTTP response.");
