@@ -39,6 +39,12 @@ type_info::~type_info() {}
 #ifndef SHMBOF_NOTIFY
 #define SHMBOF_NOTIFY 0x00000002
 #endif
+#ifndef SHFS_SHOWTASKBAR
+#define SHFS_SHOWTASKBAR 0x0001
+#endif
+#ifndef WM_SYSCOLORCHANGE
+#define WM_SYSCOLORCHANGE 0x0015
+#endif
 
 #include "DiscordApi.hpp"
 #include "Storage.hpp"
@@ -130,6 +136,9 @@ static HWND EditButton;
 static HWND DeleteButton;
 static HWND LogoutButton;
 
+static HBRUSH WindowBrush = 0;
+static HBRUSH FaceBrush = 0;
+
 static WNDPROC OrigProxyEditProc = 0;
 static WNDPROC OrigTokenEditProc = 0;
 static WNDPROC OrigMessageEditProc = 0;
@@ -184,6 +193,20 @@ static void SetSoftkeyOverrides(HWND window, bool enabled);
 static void SetupSmartphoneSoftkeys(HWND window);
 static void CleanupSmartphoneSoftkeys(HWND window);
 static void CloseActiveMenu();
+
+static void RecreateSystemBrushes()
+{
+    if (WindowBrush != 0) { DeleteObject(WindowBrush); WindowBrush = 0; }
+    if (FaceBrush != 0) { DeleteObject(FaceBrush); FaceBrush = 0; }
+    WindowBrush = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
+    FaceBrush = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
+}
+
+static void EnsureTaskbarVisible(HWND window)
+{
+    if (window != 0)
+        SHFullScreen(window, SHFS_SHOWTASKBAR);
+}
 
 static TString Utf8ToWide(const std::string& input)
 {
@@ -762,6 +785,7 @@ static void UpdateSoftkeys()
 static void ForceFullScreenRedraw()
 {
     if (MainWindow == 0 || !IsWindow(MainWindow)) return;
+    EnsureTaskbarVisible(MainWindow);
     Layout(MainWindow);
     UpdateSoftkeys();
     RedrawWindow(MainWindow, 0, 0,
@@ -1689,18 +1713,52 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     {
     case WM_CREATE:
         MainWindow = window;
+        RecreateSystemBrushes();
         HideCloseButton(window);
+        EnsureTaskbarVisible(window);
         SetupSmartphoneSoftkeys(window);
         try { CreateControls(window); }
         catch (const std::string& error)
         {
             CleanupSmartphoneSoftkeys(window);
+            if (WindowBrush != 0) { DeleteObject(WindowBrush); WindowBrush = 0; }
+            if (FaceBrush != 0) { DeleteObject(FaceBrush); FaceBrush = 0; }
             TString errWide(Utf8ToWide(error));
             ShowSystemDialog(errWide.c_str(), TEXT("Discofi"),
                              MB_OK | MB_ICONERROR);
             return -1;
         }
         return 0;
+
+    case WM_SYSCOLORCHANGE:
+        RecreateSystemBrushes();
+        ForceFullScreenRedraw();
+        return 0;
+
+    case WM_CTLCOLORSTATIC:
+        {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
+            return (LRESULT)FaceBrush;
+        }
+
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+        {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+            SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+            return (LRESULT)WindowBrush;
+        }
+
+    case WM_CTLCOLORBTN:
+        {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
+            SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
+            return (LRESULT)FaceBrush;
+        }
 
     case WM_ACTIVATE:
         if (LOWORD(wParam) != WA_INACTIVE)
@@ -1753,6 +1811,8 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_DESTROY:
         CloseActiveMenu();
         CleanupSmartphoneSoftkeys(window);
+        if (WindowBrush != 0) { DeleteObject(WindowBrush); WindowBrush = 0; }
+        if (FaceBrush != 0) { DeleteObject(FaceBrush); FaceBrush = 0; }
         PostQuitMessage(0);
         return 0;
     }
@@ -1768,16 +1828,28 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
     windowClass.lpfnWndProc = WindowProcedure;
     windowClass.hInstance = instance;
     windowClass.hCursor = LoadCursor(0, IDC_ARROW);
-    windowClass.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    windowClass.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     windowClass.lpszClassName = WindowClassName;
     if (!RegisterClass(&windowClass))
         return 1;
 
-    int width = GetSystemMetrics(SM_CXSCREEN);
-    int height = GetSystemMetrics(SM_CYSCREEN);
+    RECT workArea;
+    if (!SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0))
+    {
+        workArea.left = 0;
+        workArea.top = 0;
+        workArea.right = GetSystemMetrics(SM_CXSCREEN);
+        workArea.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+
+    int x = workArea.left;
+    int y = workArea.top;
+    int width = workArea.right - workArea.left;
+    int height = workArea.bottom - workArea.top;
+
     HWND window = CreateWindow(WindowClassName, TEXT("Discofi Native"),
                                WS_VISIBLE | WS_CAPTION,
-                               0, 0, width, height, 0, 0, instance, 0);
+                               x, y, width, height, 0, 0, instance, 0);
     if (window == 0) return 1;
     ShowWindow(window, showCommand);
     UpdateWindow(window);
