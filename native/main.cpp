@@ -103,6 +103,10 @@ static HWND LogoutButton;
 static WNDPROC OrigProxyEditProc = 0;
 static WNDPROC OrigTokenEditProc = 0;
 static WNDPROC OrigMessageEditProc = 0;
+static WNDPROC OrigButtonProc = 0;
+static WNDPROC OrigGuildListProc = 0;
+static WNDPROC OrigChannelListProc = 0;
+static WNDPROC OrigMessageListProc = 0;
 
 static bool UpdatingLists = false;
 static bool InChatView = false;
@@ -132,6 +136,8 @@ static void UpdateSoftkeys();
 static void CycleFocus(BOOL previous);
 static void OnLeftSoftkey();
 static void OnRightSoftkey();
+static bool RunCommandId(int cmdId);
+static bool HandleSmartphoneKeyDown(WPARAM key);
 
 static TString Utf8ToWide(const std::string& input)
 {
@@ -269,19 +275,182 @@ static HWND AddControl(const TCHAR* type, const TCHAR* text, DWORD style,
                         AppInstance, 0);
 }
 
+static void SetStatus(const std::string& value)
+{
+    if (StatusText != 0)
+    {
+        TString wide(Utf8ToWide(value));
+        SetWindowText(StatusText, wide.c_str());
+    }
+}
+
 static void OnLeftSoftkey()
 {
+    SetStatus("Exit pressed...");
     PromptQuit();
 }
 
 static void OnRightSoftkey()
 {
     if (!InChatView)
+    {
+        SetStatus("Login pressed...");
         Login();
+    }
     else if (SelectedChannel >= 0)
+    {
+        SetStatus("Ref pressed...");
         LoadMessages("", "", true);
+    }
     else
+    {
+        SetStatus("Ref pressed...");
         LoadGuilds();
+    }
+}
+
+static bool IsEditControl(HWND hwnd)
+{
+    return hwnd == ProxyEdit || hwnd == TokenEdit || hwnd == MessageEdit;
+}
+
+static bool IsButtonControl(HWND hwnd)
+{
+    return hwnd == ImportTokenButton || hwnd == OlderButton ||
+           hwnd == NewerButton || hwnd == RefreshButton ||
+           hwnd == TypingButton || hwnd == SendButton ||
+           hwnd == ReplyButton || hwnd == PingButton ||
+           hwnd == EditButton || hwnd == DeleteButton ||
+           hwnd == LogoutButton || hwnd == LeftSoftButton ||
+           hwnd == RightSoftButton;
+}
+
+static bool RunCommandId(int cmdId)
+{
+    switch (cmdId)
+    {
+    case ID_SOFT_LEFT:
+        OnLeftSoftkey();
+        return true;
+    case ID_SOFT_RIGHT:
+        OnRightSoftkey();
+        return true;
+    case ID_IMPORT_TOKEN:
+        SetStatus("File pressed...");
+        ImportTokenFromFile();
+        return true;
+    case ID_OLDER:
+        SetStatus("Old pressed...");
+        if (!Messages.empty())
+            LoadMessages("before", Messages.front().id, false);
+        else
+            SetStatus("No older messages.");
+        return true;
+    case ID_NEWER:
+        SetStatus("New pressed...");
+        if (!Messages.empty())
+            LoadMessages("after", Messages.back().id, true);
+        else
+            SetStatus("No newer messages.");
+        return true;
+    case ID_REFRESH:
+        SetStatus("Ref pressed...");
+        if (SelectedChannel >= 0) LoadMessages("", "", true);
+        else LoadGuilds();
+        return true;
+    case ID_TYPING:
+        SetStatus("Typ pressed...");
+        SendTypingIndicator();
+        SetStatus("Typing sent.");
+        return true;
+    case ID_SEND:
+        SetStatus("Send pressed...");
+        SendChatMessage(false);
+        return true;
+    case ID_REPLY:
+        SetStatus("Rpl pressed...");
+        SendChatMessage(true);
+        return true;
+    case ID_PING:
+        SetStatus("Ping pressed...");
+        ToggleReplyPing();
+        return true;
+    case ID_EDIT:
+        SetStatus("Edit pressed...");
+        EditMessage();
+        return true;
+    case ID_DELETE:
+        SetStatus("Del pressed...");
+        DeleteMessage();
+        return true;
+    case ID_LOGOUT:
+        SetStatus("Out pressed...");
+        Logout();
+        return true;
+    default:
+        return false;
+    }
+}
+
+static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
+                                           WPARAM wParam, LPARAM lParam)
+{
+    if (msg == WM_KEYDOWN)
+    {
+        if (wParam == VK_RETURN || wParam == VK_SPACE)
+        {
+            RunCommandId(GetDlgCtrlID(hwnd));
+            return 0;
+        }
+        if (wParam == VK_UP || wParam == VK_LEFT)
+        {
+            CycleFocus(TRUE);
+            return 0;
+        }
+        if (wParam == VK_DOWN || wParam == VK_RIGHT)
+        {
+            CycleFocus(FALSE);
+            return 0;
+        }
+        if (wParam == VK_TSOFT1 || wParam == VK_F1)
+        {
+            OnLeftSoftkey();
+            return 0;
+        }
+        if (wParam == VK_TSOFT2 || wParam == VK_F2)
+        {
+            OnRightSoftkey();
+            return 0;
+        }
+    }
+    if (OrigButtonProc)
+        return CallWindowProc(OrigButtonProc, hwnd, msg, wParam, lParam);
+    return DefWindowProc(hwnd, msg, wParam, lParam);
+}
+
+static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
+                                         WPARAM wParam, LPARAM lParam)
+{
+    if (msg == WM_KEYDOWN)
+    {
+        if (wParam == VK_TSOFT1 || wParam == VK_F1)
+        {
+            OnLeftSoftkey();
+            return 0;
+        }
+        if (wParam == VK_TSOFT2 || wParam == VK_F2)
+        {
+            OnRightSoftkey();
+            return 0;
+        }
+    }
+    if (hwnd == GuildList && OrigGuildListProc)
+        return CallWindowProc(OrigGuildListProc, hwnd, msg, wParam, lParam);
+    if (hwnd == ChannelList && OrigChannelListProc)
+        return CallWindowProc(OrigChannelListProc, hwnd, msg, wParam, lParam);
+    if (hwnd == MessageList && OrigMessageListProc)
+        return CallWindowProc(OrigMessageListProc, hwnd, msg, wParam, lParam);
+    return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
 static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
@@ -313,11 +482,13 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
         {
             if (hwnd == ProxyEdit || hwnd == TokenEdit)
             {
+                SetStatus("Login pressed...");
                 Login();
                 return 0;
             }
             if (hwnd == MessageEdit)
             {
+                SetStatus("Send pressed...");
                 SendChatMessage(false);
                 return 0;
             }
@@ -331,15 +502,6 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
     if (hwnd == MessageEdit && OrigMessageEditProc)
         return CallWindowProc(OrigMessageEditProc, hwnd, msg, wParam, lParam);
     return DefWindowProc(hwnd, msg, wParam, lParam);
-}
-
-static void SetStatus(const std::string& value)
-{
-    if (StatusText != 0)
-    {
-        TString wide(Utf8ToWide(value));
-        SetWindowText(StatusText, wide.c_str());
-    }
 }
 
 static void HideCloseButton(HWND window)
@@ -356,107 +518,77 @@ static void UpdateSoftkeys()
         SetWindowText(RightSoftButton, !InChatView ? TEXT("Login") : TEXT("Ref"));
 }
 
-static void FocusFirstVisibleControl()
+static void BuildFocusOrder(std::vector<HWND>& out)
 {
+    out.clear();
+    HWND candidates[16];
+    int count = 0;
+
     if (!InChatView)
     {
-        if (ProxyEdit && IsWindowVisible(ProxyEdit)) SetFocus(ProxyEdit);
+        candidates[count++] = ProxyEdit;
+        candidates[count++] = TokenEdit;
+        candidates[count++] = ImportTokenButton;
+        candidates[count++] = LeftSoftButton;
+        candidates[count++] = RightSoftButton;
     }
     else
     {
-        if (GuildList && IsWindowVisible(GuildList)) SetFocus(GuildList);
+        candidates[count++] = GuildList;
+        candidates[count++] = ChannelList;
+        candidates[count++] = MessageList;
+        candidates[count++] = MessageEdit;
+        candidates[count++] = OlderButton;
+        candidates[count++] = NewerButton;
+        candidates[count++] = RefreshButton;
+        candidates[count++] = TypingButton;
+        candidates[count++] = SendButton;
+        candidates[count++] = ReplyButton;
+        candidates[count++] = PingButton;
+        candidates[count++] = EditButton;
+        candidates[count++] = DeleteButton;
+        candidates[count++] = LogoutButton;
+        candidates[count++] = LeftSoftButton;
+        candidates[count++] = RightSoftButton;
+    }
+
+    int i = 0;
+    for (i = 0; i < count; ++i)
+    {
+        HWND h = candidates[i];
+        if (h != 0 && IsWindowVisible(h) && IsWindowEnabled(h))
+            out.push_back(h);
     }
 }
 
 static void CycleFocus(BOOL previous)
 {
+    std::vector<HWND> order;
+    BuildFocusOrder(order);
+    if (order.empty()) return;
+
     HWND current = GetFocus();
-    if (!current || !IsChild(MainWindow, current))
+    int found = -1;
+    size_t i = 0;
+    for (i = 0; i < order.size(); ++i)
     {
-        FocusFirstVisibleControl();
-        return;
-    }
-
-    HWND next = GetNextDlgTabItem(MainWindow, current, previous);
-    int safety = 0;
-    while (next && next != current && safety < 48)
-    {
-        if (IsWindowVisible(next) && IsWindowEnabled(next))
+        if (order[i] == current)
         {
-            SetFocus(next);
-            return;
+            found = (int)i;
+            break;
         }
-        next = GetNextDlgTabItem(MainWindow, next, previous);
-        ++safety;
     }
-}
 
-static bool IsEditControl(HWND hwnd)
-{
-    return hwnd == ProxyEdit || hwnd == TokenEdit || hwnd == MessageEdit;
-}
+    int n = (int)order.size();
+    int nextIdx = 0;
+    if (found < 0)
+        nextIdx = previous ? (n - 1) : 0;
+    else if (previous)
+        nextIdx = (found - 1 + n) % n;
+    else
+        nextIdx = (found + 1) % n;
 
-static bool IsButtonControl(HWND hwnd)
-{
-    return hwnd == ImportTokenButton || hwnd == OlderButton ||
-           hwnd == NewerButton || hwnd == RefreshButton ||
-           hwnd == TypingButton || hwnd == SendButton ||
-           hwnd == ReplyButton || hwnd == PingButton ||
-           hwnd == EditButton || hwnd == DeleteButton ||
-           hwnd == LogoutButton || hwnd == LeftSoftButton ||
-           hwnd == RightSoftButton;
-}
-
-static bool RunCommandId(int cmdId)
-{
-    switch (cmdId)
-    {
-    case ID_SOFT_LEFT:
-        OnLeftSoftkey();
-        return true;
-    case ID_SOFT_RIGHT:
-        OnRightSoftkey();
-        return true;
-    case ID_IMPORT_TOKEN:
-        ImportTokenFromFile();
-        return true;
-    case ID_OLDER:
-        if (!Messages.empty())
-            LoadMessages("before", Messages.front().id, false);
-        return true;
-    case ID_NEWER:
-        if (!Messages.empty())
-            LoadMessages("after", Messages.back().id, true);
-        return true;
-    case ID_REFRESH:
-        if (SelectedChannel >= 0) LoadMessages("", "", true);
-        else LoadGuilds();
-        return true;
-    case ID_TYPING:
-        SendTypingIndicator();
-        SetStatus("Typing sent.");
-        return true;
-    case ID_SEND:
-        SendChatMessage(false);
-        return true;
-    case ID_REPLY:
-        SendChatMessage(true);
-        return true;
-    case ID_PING:
-        ToggleReplyPing();
-        return true;
-    case ID_EDIT:
-        EditMessage();
-        return true;
-    case ID_DELETE:
-        DeleteMessage();
-        return true;
-    case ID_LOGOUT:
-        Logout();
-        return true;
-    default:
-        return false;
-    }
+    SetFocus(order[nextIdx]);
 }
 
 static bool HandleSmartphoneKeyDown(WPARAM key)
@@ -502,11 +634,13 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
         }
         if (key == VK_RETURN && (focused == ProxyEdit || focused == TokenEdit))
         {
+            SetStatus("Login pressed...");
             Login();
             return true;
         }
         if (key == VK_RETURN && focused == MessageEdit)
         {
+            SetStatus("Send pressed...");
             SendChatMessage(false);
             return true;
         }
@@ -564,6 +698,9 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
         }
     }
 
+    char buf[32];
+    sprintf(buf, "Key 0x%X", (unsigned int)key);
+    SetStatus(buf);
     return false;
 }
 
@@ -1098,6 +1235,15 @@ static void Layout(HWND window)
                width - margin - (margin + w2 * 4), buttonHeight, TRUE);
 }
 
+static void AttachButtonSubclass(HWND btn)
+{
+    if (btn == 0) return;
+    WNDPROC prev = (WNDPROC)SetWindowLong(btn, GWL_WNDPROC,
+                                          (LONG)ButtonSubclassProc);
+    if (OrigButtonProc == 0 && prev != 0 && prev != ButtonSubclassProc)
+        OrigButtonProc = prev;
+}
+
 static void CreateControls(HWND window)
 {
     ProxyLabel = AddControl(TEXT("STATIC"), TEXT("TLSP proxy (127.0.0.1:80)"),
@@ -1146,12 +1292,33 @@ static void CreateControls(HWND window)
     RightSoftButton = AddControl(TEXT("BUTTON"), TEXT("Login"), BS_PUSHBUTTON |
                                  WS_TABSTOP, ID_SOFT_RIGHT, window);
 
+    AttachButtonSubclass(ImportTokenButton);
+    AttachButtonSubclass(OlderButton);
+    AttachButtonSubclass(NewerButton);
+    AttachButtonSubclass(RefreshButton);
+    AttachButtonSubclass(TypingButton);
+    AttachButtonSubclass(SendButton);
+    AttachButtonSubclass(ReplyButton);
+    AttachButtonSubclass(PingButton);
+    AttachButtonSubclass(EditButton);
+    AttachButtonSubclass(DeleteButton);
+    AttachButtonSubclass(LogoutButton);
+    AttachButtonSubclass(LeftSoftButton);
+    AttachButtonSubclass(RightSoftButton);
+
     OrigProxyEditProc = (WNDPROC)SetWindowLong(ProxyEdit, GWL_WNDPROC,
                                                (LONG)EditSubclassProc);
     OrigTokenEditProc = (WNDPROC)SetWindowLong(TokenEdit, GWL_WNDPROC,
                                                (LONG)EditSubclassProc);
     OrigMessageEditProc = (WNDPROC)SetWindowLong(MessageEdit, GWL_WNDPROC,
                                                  (LONG)EditSubclassProc);
+
+    OrigGuildListProc = (WNDPROC)SetWindowLong(GuildList, GWL_WNDPROC,
+                                               (LONG)ListSubclassProc);
+    OrigChannelListProc = (WNDPROC)SetWindowLong(ChannelList, GWL_WNDPROC,
+                                                 (LONG)ListSubclassProc);
+    OrigMessageListProc = (WNDPROC)SetWindowLong(MessageList, GWL_WNDPROC,
+                                                 (LONG)ListSubclassProc);
 
     std::string loadedProxy = Storage::LoadProxy();
     if (loadedProxy.empty()) loadedProxy = DefaultTlspProxy;
@@ -1191,6 +1358,11 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_SIZE:
         if (ProxyEdit != 0) Layout(window);
         return 0;
+
+    case WM_HOTKEY:
+        if (HandleSmartphoneKeyDown((WPARAM)HIWORD(lParam)))
+            return 0;
+        break;
 
     case WM_KEYDOWN:
         if (HandleSmartphoneKeyDown(wParam))
