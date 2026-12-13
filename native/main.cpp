@@ -237,17 +237,34 @@ static TString GetAppFolderFile(const char* name)
 
 static std::string TrimAndCapToken(const std::string& raw)
 {
+    std::string data = raw;
+    if (data.size() >= 3 &&
+        (unsigned char)data[0] == 0xEF &&
+        (unsigned char)data[1] == 0xBB &&
+        (unsigned char)data[2] == 0xBF)
+    {
+        data.erase(0, 3);
+    }
+
     size_t start = 0;
-    while (start < raw.size() &&
-           (raw[start] == ' ' || raw[start] == '\t' ||
-            raw[start] == '\r' || raw[start] == '\n'))
+    while (start < data.size() &&
+           (data[start] == ' ' || data[start] == '\t' ||
+            data[start] == '\r' || data[start] == '\n'))
         ++start;
-    size_t end = raw.size();
+    size_t end = data.size();
     while (end > start &&
-           (raw[end - 1] == ' ' || raw[end - 1] == '\t' ||
-            raw[end - 1] == '\r' || raw[end - 1] == '\n'))
+           (data[end - 1] == ' ' || data[end - 1] == '\t' ||
+            data[end - 1] == '\r' || data[end - 1] == '\n'))
         --end;
-    std::string trimmed = raw.substr(start, end - start);
+
+    std::string trimmed = data.substr(start, end - start);
+    if (trimmed.size() >= 2 &&
+        ((trimmed[0] == '"' && trimmed[trimmed.size() - 1] == '"') ||
+         (trimmed[0] == '\'' && trimmed[trimmed.size() - 1] == '\'')))
+    {
+        trimmed = trimmed.substr(1, trimmed.size() - 2);
+    }
+
     if (trimmed.size() > 200) trimmed.resize(200);
     return trimmed;
 }
@@ -681,16 +698,6 @@ static void SetSoftkeyOverrides(HWND window, bool enabled)
                     MAKELPARAM(flag, SHMBOF_NODEFAULT | SHMBOF_NOTIFY));
         SendMessage(MenuBarHwnd, SHCMBM_OVERRIDEKEY, VK_TSOFT2,
                     MAKELPARAM(flag, SHMBOF_NODEFAULT | SHMBOF_NOTIFY));
-    }
-
-    if (enabled)
-    {
-        RegisterHotKey(window, ID_HK_LEFT_F1, 0, VK_F1);
-        RegisterHotKey(window, ID_HK_RIGHT_F2, 0, VK_F2);
-    }
-    else
-    {
-        UnregisterSoftkeyHotkeys(window);
     }
 }
 
@@ -1292,7 +1299,7 @@ static void ImportTokenFromFile()
         {
             SetStatus("token.txt not found next to exe.");
             ShowSystemDialog(
-                TEXT("Place your token in token.txt next to DiscofiNative.exe."),
+                TEXT("Place your token in token.txt next to Discofi.exe."),
                 TEXT("Import Token"), MB_OK | MB_ICONINFORMATION);
             return;
         }
@@ -1714,10 +1721,17 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_HOTKEY:
-        if (RunCommandId((int)wParam))
+        if (wParam == VK_TSOFT1 || wParam == VK_F1)
+        {
+            OnLeftSoftkey();
             return 0;
-        if (InterceptSoftkey((WPARAM)LOWORD(lParam)) ||
-            InterceptSoftkey((WPARAM)HIWORD(lParam)))
+        }
+        if (wParam == VK_TSOFT2 || wParam == VK_F2)
+        {
+            OnRightSoftkey();
+            return 0;
+        }
+        if (RunCommandId((int)wParam))
             return 0;
         break;
 
