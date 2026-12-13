@@ -13,6 +13,8 @@ type_info::~type_info() {}
 #include "DiscordApi.hpp"
 #include "Storage.hpp"
 
+typedef std::basic_string<TCHAR> TString;
+
 struct Guild
 {
     std::string id;
@@ -115,20 +117,20 @@ static void ToggleReplyPing();
 static void Logout();
 static void PromptQuit();
 
-static std::wstring Utf8ToWide(const std::string& input)
+static TString Utf8ToWide(const std::string& input)
 {
-    if (input.empty()) return std::wstring();
+    if (input.empty()) return TString();
     int count = MultiByteToWideChar(CP_UTF8, 0, input.c_str(),
                                     (int)input.size(), 0, 0);
     if (count <= 0) throw std::string("Could not decode UTF-8 text.");
-    std::wstring output(count, L'\0');
+    TString output(count, TEXT('\0'));
     if (MultiByteToWideChar(CP_UTF8, 0, input.c_str(), (int)input.size(),
                             &output[0], count) != count)
         throw std::string("Could not decode UTF-8 text.");
     return output;
 }
 
-static std::string WideToUtf8(const std::wstring& input)
+static std::string WideToUtf8(const TString& input)
 {
     if (input.empty()) return std::string();
     int count = WideCharToMultiByte(CP_UTF8, 0, input.c_str(),
@@ -141,7 +143,7 @@ static std::string WideToUtf8(const std::wstring& input)
     return output;
 }
 
-static std::basic_string<TCHAR> GetAppFolderFile(const char* name)
+static TString GetAppFolderFile(const char* name)
 {
     TCHAR path[MAX_PATH];
     DWORD length = GetModuleFileName(0, path, MAX_PATH);
@@ -158,10 +160,11 @@ static std::basic_string<TCHAR> GetAppFolderFile(const char* name)
 
     TCHAR full[MAX_PATH];
     _tcscpy(full, path);
-    for (size_t i = 0; i < nameLen; ++i)
+    size_t i = 0;
+    for (i = 0; i < nameLen; ++i)
         full[pathLen + i] = (TCHAR)name[i];
     full[pathLen + nameLen] = 0;
-    return std::basic_string<TCHAR>(full);
+    return TString(full);
 }
 
 static std::string TrimAndCapToken(const std::string& raw)
@@ -201,7 +204,7 @@ static std::string FormatSnowflakeTime(const std::string& idStr)
     // Discord epoch: 2015-01-01T00:00:00Z = 1420070400000 ms
     unsigned __int64 ms = (sf >> 22) + 1420070400000ui64;
     unsigned __int64 sec = ms / 1000ui64;
-    // Windows FILETIME offset (1601-01-01 to 1970-01-01) = 11644473600 s
+    // Windows FILETIME epoch offset (1601-01-01 to 1970-01-01) = 11644473600 s
     unsigned __int64 ft100ns = (sec + 11644473600ui64) * 10000000ui64;
 
     FILETIME ft, localFt;
@@ -230,36 +233,10 @@ static bool HasValidTokenPrefix(const std::string& token)
     return true;
 }
 
-static std::wstring Utf8ToWide(const std::string& input)
-{
-    if (input.empty()) return std::wstring();
-    int count = MultiByteToWideChar(CP_UTF8, 0, input.c_str(),
-                                    (int)input.size(), 0, 0);
-    if (count <= 0) throw std::string("Could not decode UTF-8 text.");
-    std::wstring output(count, L'\0');
-    if (MultiByteToWideChar(CP_UTF8, 0, input.c_str(), (int)input.size(),
-                            &output[0], count) != count)
-        throw std::string("Could not decode UTF-8 text.");
-    return output;
-}
-
-static std::string WideToUtf8(const std::wstring& input)
-{
-    if (input.empty()) return std::string();
-    int count = WideCharToMultiByte(CP_UTF8, 0, input.c_str(),
-                                    (int)input.size(), 0, 0, 0, 0);
-    if (count <= 0) throw std::string("Could not encode UTF-8 text.");
-    std::string output(count, '\0');
-    if (WideCharToMultiByte(CP_UTF8, 0, input.c_str(), (int)input.size(),
-                            &output[0], count, 0, 0) != count)
-        throw std::string("Could not encode UTF-8 text.");
-    return output;
-}
-
-static std::wstring ReadControl(HWND control)
+static TString ReadControl(HWND control)
 {
     int length = GetWindowTextLength(control);
-    std::wstring value(length + 1, L'\0');
+    TString value(length + 1, TEXT('\0'));
     GetWindowText(control, &value[0], length + 1);
     value.resize(length);
     return value;
@@ -282,7 +259,7 @@ static void SetStatus(const std::string& value)
 {
     if (StatusText != 0)
     {
-        std::wstring wide = Utf8ToWide(value);
+        TString wide(Utf8ToWide(value));
         SetWindowText(StatusText, wide.c_str());
     }
 }
@@ -470,13 +447,13 @@ static void ShowChat()
 
 static void AddComboItem(HWND combo, const std::string& value)
 {
-    std::wstring wide = Utf8ToWide(value);
+    TString wide(Utf8ToWide(value));
     SendMessage(combo, CB_ADDSTRING, 0, (LPARAM)wide.c_str());
 }
 
 static void AddListItem(HWND list, const std::string& value)
 {
-    std::wstring wide = Utf8ToWide(value);
+    TString wide(Utf8ToWide(value));
     SendMessage(list, LB_ADDSTRING, 0, (LPARAM)wide.c_str());
 }
 
@@ -711,7 +688,7 @@ static void ImportTokenFromFile()
 {
     try
     {
-        std::basic_string<TCHAR> path = GetAppFolderFile("token.txt");
+        TString path(GetAppFolderFile("token.txt"));
         HANDLE file = CreateFile(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                  0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
         if (file == INVALID_HANDLE_VALUE)
@@ -734,7 +711,8 @@ static void ImportTokenFromFile()
         if (token.empty())
             throw std::string("token.txt is empty.");
 
-        SetWindowText(TokenEdit, Utf8ToWide(token).c_str());
+        TString wideToken(Utf8ToWide(token));
+        SetWindowText(TokenEdit, wideToken.c_str());
         SetStatus("Imported token from token.txt.");
     }
     catch (const std::string& error) { SetStatus(error); }
@@ -750,8 +728,10 @@ static void Login()
         if (!HasValidTokenPrefix(CurrentToken))
             throw std::string("Token format looks invalid.");
         if (CurrentProxy.empty()) CurrentProxy = DefaultTlspProxy;
-        SetWindowText(ProxyEdit, Utf8ToWide(CurrentProxy).c_str());
-        SetWindowText(TokenEdit, Utf8ToWide(CurrentToken).c_str());
+        TString wideProxy(Utf8ToWide(CurrentProxy));
+        TString wideToken(Utf8ToWide(CurrentToken));
+        SetWindowText(ProxyEdit, wideProxy.c_str());
+        SetWindowText(TokenEdit, wideToken.c_str());
 
         SetStatus("Connecting via TLSP proxy...");
         DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me");
@@ -970,8 +950,8 @@ static void CreateControls(HWND window)
     if (loadedProxy.empty()) loadedProxy = DefaultTlspProxy;
     CurrentProxy = loadedProxy;
 
-    std::wstring proxy = Utf8ToWide(CurrentProxy);
-    std::wstring token = Utf8ToWide(Storage::LoadToken());
+    TString proxy(Utf8ToWide(CurrentProxy));
+    TString token(Utf8ToWide(Storage::LoadToken()));
     SetWindowText(ProxyEdit, proxy.c_str());
     SetWindowText(TokenEdit, token.c_str());
     Layout(window);
@@ -988,7 +968,8 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         try { CreateControls(window); }
         catch (const std::string& error)
         {
-            MessageBox(window, Utf8ToWide(error).c_str(), TEXT("Discofi"),
+            TString errWide(Utf8ToWide(error));
+            MessageBox(window, errWide.c_str(), TEXT("Discofi"),
                        MB_OK | MB_ICONERROR);
             return -1;
         }
