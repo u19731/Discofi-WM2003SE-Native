@@ -168,7 +168,7 @@ jobs:
           Write-Host "SDK headers: $smartphoneInclude; $standardInclude"
           Write-Host "SDK libraries: $smartphoneLib; $standardLib"
 
-      - name: Cache verified eVC++ 4 media
+- name: Cache verified eVC++ 4 media
         if: always() && inputs.evc4_media_url == '' && steps.toolchain.outputs.media_verified == 'true' && steps.evc4-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
@@ -211,7 +211,7 @@ jobs:
 
           $linker = Join-Path $env:EVC_TOOL_BIN "link.exe"
           $output = Join-Path $outDir "Discofi.exe"
-          & $linker @objects ws2.lib coredll.lib commctrl.lib `
+          & $linker @objects ws2.lib coredll.lib commctrl.lib aygshell.lib `
             /nologo /base:0x00010000 /stack:0x10000,0x1000 `
             /entry:WinMainCRTStartup /nodefaultlib:"libc.lib" `
             /subsystem:windowsce,4.20 /align:4096 /MACHINE:ARM `
