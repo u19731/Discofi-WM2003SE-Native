@@ -685,8 +685,6 @@ static void SetSoftkeyOverrides(HWND window, bool enabled)
 
     if (enabled)
     {
-        RegisterHotKey(window, ID_SOFT_LEFT, 0, VK_TSOFT1);
-        RegisterHotKey(window, ID_SOFT_RIGHT, 0, VK_TSOFT2);
         RegisterHotKey(window, ID_HK_LEFT_F1, 0, VK_F1);
         RegisterHotKey(window, ID_HK_RIGHT_F2, 0, VK_F2);
     }
