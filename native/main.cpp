@@ -112,8 +112,6 @@ static const char* DefaultTlspProxy = "http://127.0.0.1:80";
 static HINSTANCE AppInstance;
 static HWND MainWindow;
 static HWND MenuBarHwnd = 0;
-static HWND LeftSoftButton;
-static HWND RightSoftButton;
 static HWND ProxyLabel;
 static HWND ProxyEdit;
 static HWND TokenLabel;
@@ -498,8 +496,7 @@ static bool IsButtonControl(HWND hwnd)
            hwnd == RefreshButton || hwnd == TypingButton ||
            hwnd == SendButton || hwnd == ReplyButton ||
            hwnd == PingButton || hwnd == EditButton ||
-           hwnd == DeleteButton || hwnd == LogoutButton ||
-           hwnd == LeftSoftButton || hwnd == RightSoftButton;
+           hwnd == DeleteButton || hwnd == LogoutButton;
 }
 
 static bool RunCommandId(int cmdId)
@@ -766,19 +763,10 @@ static void CloseActiveMenu()
 
 static void UpdateSoftkeys()
 {
-    if (LeftSoftButton != 0)
+    if (MenuBarHwnd != 0)
     {
-        SetWindowText(LeftSoftButton, TEXT("Exit"));
-        ShowWindow(LeftSoftButton, SW_SHOW);
-        InvalidateRect(LeftSoftButton, 0, TRUE);
-        UpdateWindow(LeftSoftButton);
-    }
-    if (RightSoftButton != 0)
-    {
-        SetWindowText(RightSoftButton, TEXT("Menu"));
-        ShowWindow(RightSoftButton, SW_SHOW);
-        InvalidateRect(RightSoftButton, 0, TRUE);
-        UpdateWindow(RightSoftButton);
+        InvalidateRect(MenuBarHwnd, 0, TRUE);
+        UpdateWindow(MenuBarHwnd);
     }
 }
 
@@ -795,7 +783,7 @@ static void ForceFullScreenRedraw()
 static void BuildFocusOrder(std::vector<HWND>& out)
 {
     out.clear();
-    HWND candidates[15];
+    HWND candidates[14];
     int count = 0;
 
     if (!InChatView)
@@ -878,8 +866,7 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
 
     if (key == VK_RETURN || key == VK_SPACE)
     {
-        if (IsButtonControl(focused) &&
-            focused != LeftSoftButton && focused != RightSoftButton)
+        if (IsButtonControl(focused))
         {
             int ctrlId = GetDlgCtrlID(focused);
             if (!RunCommandId(ctrlId))
@@ -969,8 +956,6 @@ static void ShowLogin()
     ShowWindow(ImportTokenButton, SW_SHOW);
     ShowWindow(LoginButton, SW_SHOW);
     ShowWindow(StatusText, SW_SHOW);
-    ShowWindow(LeftSoftButton, SW_SHOW);
-    ShowWindow(RightSoftButton, SW_SHOW);
 
     ShowWindow(GuildList, SW_HIDE);
     ShowWindow(ChannelList, SW_HIDE);
@@ -1018,8 +1003,6 @@ static void ShowChat()
     ShowWindow(EditButton, SW_SHOW);
     ShowWindow(DeleteButton, SW_SHOW);
     ShowWindow(LogoutButton, SW_SHOW);
-    ShowWindow(LeftSoftButton, SW_SHOW);
-    ShowWindow(RightSoftButton, SW_SHOW);
 
     UpdateSoftkeys();
     if (!LoggedInUsername.empty())
@@ -1555,13 +1538,7 @@ static void Layout(HWND window)
     int row = 20;
     int editHeight = 19;
     int buttonHeight = 19;
-    int softHeight = 20;
-    int softTop = height - softHeight;
-    if (softTop < 24) softTop = 24;
-
-    int halfW = width / 2;
-    MoveWindow(LeftSoftButton, 0, softTop, halfW, softHeight, TRUE);
-    MoveWindow(RightSoftButton, halfW, softTop, width - halfW, softHeight, TRUE);
+    int bottomReserve = 20;
 
     int btnW = (width - margin * 2 - 4) / 2;
     MoveWindow(ProxyLabel, margin, 4, width - margin * 2, 16, TRUE);
@@ -1577,7 +1554,7 @@ static void Layout(HWND window)
     MoveWindow(ChannelList, margin, 23, width - margin * 2, row, TRUE);
     MoveWindow(StatusText, margin, 44, width - margin * 2, 14, TRUE);
 
-    int rowsBottomReserve = editHeight + buttonHeight * 2 + softHeight + 6;
+    int rowsBottomReserve = editHeight + buttonHeight * 2 + bottomReserve + 4;
     int messagesTop = 59;
     int messageTop = height - rowsBottomReserve;
     if (messageTop < messagesTop + 32) messageTop = messagesTop + 32;
@@ -1660,10 +1637,6 @@ static void CreateControls(HWND window)
                              WS_TABSTOP, ID_DELETE, window);
     LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON |
                              WS_TABSTOP, ID_LOGOUT, window);
-    LeftSoftButton = AddControl(TEXT("BUTTON"), TEXT("Exit"), BS_PUSHBUTTON,
-                                ID_SOFT_LEFT, window);
-    RightSoftButton = AddControl(TEXT("BUTTON"), TEXT("Menu"), BS_PUSHBUTTON,
-                                 ID_SOFT_RIGHT, window);
 
     AttachButtonSubclass(ImportTokenButton);
     AttachButtonSubclass(LoginButton);
@@ -1677,8 +1650,6 @@ static void CreateControls(HWND window)
     AttachButtonSubclass(EditButton);
     AttachButtonSubclass(DeleteButton);
     AttachButtonSubclass(LogoutButton);
-    AttachButtonSubclass(LeftSoftButton);
-    AttachButtonSubclass(RightSoftButton);
 
     OrigProxyEditProc = (WNDPROC)SetWindowLong(ProxyEdit, GWL_WNDPROC,
                                                (LONG)EditSubclassProc);
@@ -1848,7 +1819,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
     int height = workArea.bottom - workArea.top;
 
     HWND window = CreateWindow(WindowClassName, TEXT("Discofi Native"),
-                               WS_VISIBLE | WS_CAPTION,
+                               WS_VISIBLE,
                                x, y, width, height, 0, 0, instance, 0);
     if (window == 0) return 1;
     ShowWindow(window, showCommand);
