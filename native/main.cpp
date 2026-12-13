@@ -2,6 +2,7 @@
 #include <tchar.h>
 #include <string>
 #include <vector>
+
 #if defined(_WIN32_WCE)
 #include <typeinfo>
 
@@ -67,6 +68,7 @@ static HWND EditButton;
 static HWND DeleteButton;
 static HWND LogoutButton;
 static bool UpdatingLists = false;
+static bool InChatView = false;
 static std::string CurrentToken;
 static std::string CurrentProxy;
 static std::vector<Guild> Guilds;
@@ -75,6 +77,12 @@ static std::vector<Message> Messages;
 static int SelectedChannel = -1;
 
 static void Layout(HWND window);
+static void LoadMessages();
+static void Login();
+static void SendChatMessage();
+static void EditMessage();
+static void DeleteMessage();
+static void Logout();
 
 static std::wstring Utf8ToWide(const std::string& input)
 {
@@ -133,8 +141,122 @@ static void SetStatus(const std::string& value)
     }
 }
 
+static void FocusFirstVisibleControl()
+{
+    if (!InChatView)
+    {
+        if (ProxyEdit && IsWindowVisible(ProxyEdit)) SetFocus(ProxyEdit);
+    }
+    else
+    {
+        if (GuildList && IsWindowVisible(GuildList)) SetFocus(GuildList);
+    }
+}
+
+static void CycleFocus(BOOL previous)
+{
+    HWND current = GetFocus();
+    if (!current || !IsChild(MainWindow, current))
+    {
+        FocusFirstVisibleControl();
+        return;
+    }
+
+    HWND next = GetNextDlgTabItem(MainWindow, current, previous);
+    int safety = 0;
+    while (next && next != current && safety < 32)
+    {
+        if (IsWindowVisible(next) && IsWindowEnabled(next))
+        {
+            SetFocus(next);
+            return;
+        }
+        next = GetNextDlgTabItem(MainWindow, next, previous);
+        ++safety;
+    }
+}
+
+static bool IsEditControl(HWND hwnd)
+{
+    return hwnd == ProxyEdit || hwnd == TokenEdit || hwnd == MessageEdit;
+}
+
+static bool IsButtonControl(HWND hwnd)
+{
+    return hwnd == LoginButton || hwnd == RefreshButton || hwnd == SendButton ||
+           hwnd == EditButton || hwnd == DeleteButton || hwnd == LogoutButton;
+}
+
+static bool HandleSmartphoneKeyDown(WPARAM key)
+{
+    HWND focused = GetFocus();
+
+    if (key == VK_TAB)
+    {
+        CycleFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+        return true;
+    }
+
+    if (key == VK_RETURN)
+    {
+        if (IsButtonControl(focused))
+        {
+            SendMessage(focused, BM_CLICK, 0, 0);
+            return true;
+        }
+        if (focused == ProxyEdit || focused == TokenEdit)
+        {
+            Login();
+            return true;
+        }
+        if (focused == MessageEdit)
+        {
+            SendChatMessage();
+            return true;
+        }
+        if (focused == MessageList)
+        {
+            if (MessageEdit && IsWindowVisible(MessageEdit))
+                SetFocus(MessageEdit);
+            return true;
+        }
+    }
+
+    if (!IsEditControl(focused))
+    {
+        if (key == VK_RIGHT)
+        {
+            CycleFocus(FALSE);
+            return true;
+        }
+        if (key == VK_LEFT)
+        {
+            CycleFocus(TRUE);
+            return true;
+        }
+    }
+
+    if (focused == MessageList && (key == VK_UP || key == VK_DOWN))
+    {
+        int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
+        if (count > 0)
+        {
+            int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+            if (cur == LB_ERR) cur = (key == VK_DOWN) ? 0 : count - 1;
+            else cur += (key == VK_DOWN) ? 1 : -1;
+            if (cur < 0) cur = 0;
+            if (cur >= count) cur = count - 1;
+            SendMessage(MessageList, LB_SETCURSEL, cur, 0);
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static void ShowLogin()
 {
+    InChatView = false;
     Layout(MainWindow);
     ShowWindow(ProxyLabel, SW_SHOW);
     ShowWindow(ProxyEdit, SW_SHOW);
@@ -152,11 +274,13 @@ static void ShowLogin()
     ShowWindow(EditButton, SW_HIDE);
     ShowWindow(DeleteButton, SW_HIDE);
     ShowWindow(LogoutButton, SW_HIDE);
-    SetStatus("Enter the tlsp proxy and a token.");
+    SetStatus("D-Pad/Tab to move, Enter to select.");
+    if (ProxyEdit) SetFocus(ProxyEdit);
 }
 
 static void ShowChat()
 {
+    InChatView = true;
     Layout(MainWindow);
     ShowWindow(ProxyLabel, SW_HIDE);
     ShowWindow(ProxyEdit, SW_HIDE);
@@ -174,6 +298,7 @@ static void ShowChat()
     ShowWindow(DeleteButton, SW_SHOW);
     ShowWindow(LogoutButton, SW_SHOW);
     SetStatus("Loading servers...");
+    if (GuildList) SetFocus(GuildList);
 }
 
 static void AddComboItem(HWND combo, const std::string& value)
@@ -195,8 +320,6 @@ static std::string JsonString(const JsonValue& object, const char* field,
     return value.GetType() == JsonValue::String ||
            value.GetType() == JsonValue::Number ? value.AsString() : fallback;
 }
-
-static void LoadMessages();
 
 static void LoadChannels(int guildIndex)
 {
@@ -314,6 +437,9 @@ static void LoadMessages()
             Messages.push_back(message);
             AddListItem(MessageList, line);
         }
+        int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
+        if (count > 0)
+            SendMessage(MessageList, LB_SETCURSEL, count - 1, 0);
         SetStatus("Ready");
     }
     catch (const std::string& error) { SetStatus(error); }
@@ -420,29 +546,29 @@ static void Layout(HWND window)
     GetClientRect(window, &client);
     int width = client.right - client.left;
     int height = client.bottom - client.top;
-    int margin = 3;
-    int row = 22;
-    int editHeight = 22;
-    int buttonHeight = 23;
+    int margin = 2;
+    int row = 20;
+    int editHeight = 20;
+    int buttonHeight = 21;
 
-    MoveWindow(ProxyLabel, margin, 8, width - margin * 2, 18, TRUE);
-    MoveWindow(ProxyEdit, margin, 27, width - margin * 2, editHeight, TRUE);
-    MoveWindow(TokenLabel, margin, 57, width - margin * 2, 18, TRUE);
-    MoveWindow(TokenEdit, margin, 76, width - margin * 2, editHeight, TRUE);
-    MoveWindow(LoginButton, margin, 106, width - margin * 2, buttonHeight, TRUE);
-    MoveWindow(StatusText, margin, 137, width - margin * 2, 38, TRUE);
+    MoveWindow(ProxyLabel, margin, 4, width - margin * 2, 16, TRUE);
+    MoveWindow(ProxyEdit, margin, 21, width - margin * 2, editHeight, TRUE);
+    MoveWindow(TokenLabel, margin, 45, width - margin * 2, 16, TRUE);
+    MoveWindow(TokenEdit, margin, 62, width - margin * 2, editHeight, TRUE);
+    MoveWindow(LoginButton, margin, 87, width - margin * 2, buttonHeight, TRUE);
+    MoveWindow(StatusText, margin, 112, width - margin * 2, 34, TRUE);
 
     MoveWindow(GuildList, margin, 2, width - margin * 2, row, TRUE);
-    MoveWindow(ChannelList, margin, 26, width - margin * 2, row, TRUE);
-    MoveWindow(StatusText, margin, 50, width - margin * 2, 16, TRUE);
-    int messagesTop = 68;
-    int messageTop = height - editHeight - buttonHeight - 8;
-    if (messageTop < messagesTop + 40) messageTop = messagesTop + 40;
+    MoveWindow(ChannelList, margin, 24, width - margin * 2, row, TRUE);
+    MoveWindow(StatusText, margin, 46, width - margin * 2, 15, TRUE);
+    int messagesTop = 63;
+    int messageTop = height - editHeight - buttonHeight - 5;
+    if (messageTop < messagesTop + 36) messageTop = messagesTop + 36;
     MoveWindow(MessageList, margin, messagesTop, width - margin * 2,
-               messageTop - messagesTop - 3, TRUE);
+               messageTop - messagesTop - 2, TRUE);
     MoveWindow(MessageEdit, margin, messageTop, width - margin * 2,
                editHeight, TRUE);
-    int buttonTop = messageTop + editHeight + 3;
+    int buttonTop = messageTop + editHeight + 2;
     int buttonWidth = (width - margin * 2) / 5;
     MoveWindow(RefreshButton, margin, buttonTop, buttonWidth, buttonHeight, TRUE);
     MoveWindow(SendButton, margin + buttonWidth, buttonTop, buttonWidth, buttonHeight, TRUE);
@@ -462,7 +588,7 @@ static void CreateControls(HWND window)
                             ID_TOKEN_LABEL, window);
     TokenEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER | ES_AUTOHSCROLL |
                            ES_PASSWORD | WS_TABSTOP, ID_TOKEN, window);
-    LoginButton = AddControl(TEXT("BUTTON"), TEXT("Verify token / Login"),
+    LoginButton = AddControl(TEXT("BUTTON"), TEXT("Login"),
                              BS_PUSHBUTTON | WS_TABSTOP, ID_LOGIN, window);
     StatusText = AddControl(TEXT("STATIC"), TEXT(""), SS_LEFT, ID_STATUS, window);
     GuildList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
@@ -512,6 +638,11 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_SIZE:
         if (ProxyEdit != 0) Layout(window);
         return 0;
+
+    case WM_KEYDOWN:
+        if (HandleSmartphoneKeyDown(wParam))
+            return 0;
+        break;
 
     case WM_COMMAND:
         if (HIWORD(wParam) == CBN_SELCHANGE && !UpdatingLists)
@@ -575,6 +706,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
     MSG message;
     while (GetMessage(&message, 0, 0, 0) > 0)
     {
+        if (message.message == WM_KEYDOWN && HandleSmartphoneKeyDown(message.wParam))
+            continue;
         TranslateMessage(&message);
         DispatchMessage(&message);
     }
