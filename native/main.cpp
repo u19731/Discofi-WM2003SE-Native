@@ -70,6 +70,8 @@ static const char* DefaultTlspProxy = "http://127.0.0.1:80";
 static HINSTANCE AppInstance;
 static HWND MainWindow;
 static HWND MenuBarWindow;
+static UINT LeftSoftkeyCmd = IDM_SOFTKEY_LEFT;
+static UINT RightSoftkeyCmd = IDM_SOFTKEY_RIGHT;
 static HWND ProxyLabel;
 static HWND ProxyEdit;
 static HWND TokenLabel;
@@ -121,6 +123,8 @@ static void Logout();
 static void PromptQuit();
 static void UpdateSoftkeys();
 static void CycleFocus(BOOL previous);
+static void OnLeftSoftkey();
+static void OnRightSoftkey();
 
 static TString Utf8ToWide(const std::string& input)
 {
@@ -273,6 +277,16 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
             CycleFocus(FALSE);
             return 0;
         }
+        if (wParam == VK_F1)
+        {
+            OnLeftSoftkey();
+            return 0;
+        }
+        if (wParam == VK_F2)
+        {
+            OnRightSoftkey();
+            return 0;
+        }
         if (wParam == VK_RETURN)
         {
             if (hwnd == ProxyEdit || hwnd == TokenEdit)
@@ -312,16 +326,27 @@ static void HideCloseButton(HWND window)
         SHDoneButton(window, SHDB_HIDE);
 }
 
-static int AddToolbarString(HWND toolbar, const TCHAR* text)
+static void SetSlotLabelByIndex(int index, const TCHAR* text, UINT* outCmd)
 {
-    if (toolbar == 0) return -1;
-    TCHAR buf[32];
-    int len = _tcslen(text);
-    if (len >= 30) len = 29;
-    _tcsncpy(buf, text, len);
-    buf[len] = 0;
-    buf[len + 1] = 0;
-    return (int)SendMessage(toolbar, TB_ADDSTRING, 0, (LPARAM)buf);
+    if (MenuBarWindow == 0) return;
+    int count = (int)SendMessage(MenuBarWindow, TB_BUTTONCOUNT, 0, 0);
+    if (index < 0 || index >= count) return;
+
+    TBBUTTON btn;
+    ZeroMemory(&btn, sizeof(btn));
+    if (!SendMessage(MenuBarWindow, TB_GETBUTTON, index, (LPARAM)&btn))
+        return;
+
+    UINT cmd = (UINT)btn.idCommand;
+    if (outCmd != 0) *outCmd = cmd;
+
+    TBBUTTONINFO tbbi;
+    ZeroMemory(&tbbi, sizeof(tbbi));
+    tbbi.cbSize = sizeof(tbbi);
+    tbbi.dwMask = TBIF_TEXT | TBIF_STATE;
+    tbbi.fsState = TBSTATE_ENABLED;
+    tbbi.pszText = (LPTSTR)text;
+    SendMessage(MenuBarWindow, TB_SETBUTTONINFO, cmd, (LPARAM)&tbbi);
 }
 
 static void CreateSoftkeyBar(HWND window)
@@ -336,44 +361,8 @@ static void CreateSoftkeyBar(HWND window)
         return;
 
     MenuBarWindow = mbi.hwndMB;
-
-    int loginIdx = AddToolbarString(MenuBarWindow, TEXT("Login"));
-    int exitIdx = AddToolbarString(MenuBarWindow, TEXT("Exit"));
-
-    TBBUTTON leftBtn;
-    ZeroMemory(&leftBtn, sizeof(leftBtn));
-    leftBtn.iBitmap = I_IMAGENONE;
-    leftBtn.idCommand = IDM_SOFTKEY_LEFT;
-    leftBtn.fsState = TBSTATE_ENABLED;
-    leftBtn.fsStyle = TBSTYLE_BUTTON | TBSTYLE_AUTOSIZE;
-    leftBtn.iString = loginIdx;
-    SendMessage(MenuBarWindow, TB_INSERTBUTTON, 0, (LPARAM)&leftBtn);
-
-    TBBUTTON rightBtn;
-    ZeroMemory(&rightBtn, sizeof(rightBtn));
-    rightBtn.iBitmap = I_IMAGENONE;
-    rightBtn.idCommand = IDM_SOFTKEY_RIGHT;
-    rightBtn.fsState = TBSTATE_ENABLED;
-    rightBtn.fsStyle = TBSTYLE_BUTTON | TBSTYLE_AUTOSIZE;
-    rightBtn.iString = exitIdx;
-    SendMessage(MenuBarWindow, TB_INSERTBUTTON, 1, (LPARAM)&rightBtn);
-
-    SendMessage(MenuBarWindow, TB_AUTOSIZE, 0, 0);
-}
-
-static void SetSoftkeyLabel(int commandId, const TCHAR* text)
-{
-    if (MenuBarWindow == 0) return;
-    int strIdx = AddToolbarString(MenuBarWindow, text);
-    if (strIdx < 0) return;
-
-    TBBUTTONINFO tbbi;
-    ZeroMemory(&tbbi, sizeof(tbbi));
-    tbbi.cbSize = sizeof(tbbi);
-    tbbi.dwMask = TBIF_TEXT | TBIF_STATE;
-    tbbi.fsState = TBSTATE_ENABLED;
-    tbbi.pszText = (LPTSTR)text;
-    SendMessage(MenuBarWindow, TB_SETBUTTONINFO, commandId, (LPARAM)&tbbi);
+    SetSlotLabelByIndex(0, TEXT("Login"), &LeftSoftkeyCmd);
+    SetSlotLabelByIndex(1, TEXT("Exit"), &RightSoftkeyCmd);
     SendMessage(MenuBarWindow, TB_AUTOSIZE, 0, 0);
 }
 
@@ -381,14 +370,16 @@ static void UpdateSoftkeys()
 {
     if (!InChatView)
     {
-        SetSoftkeyLabel(IDM_SOFTKEY_LEFT, TEXT("Login"));
-        SetSoftkeyLabel(IDM_SOFTKEY_RIGHT, TEXT("Exit"));
+        SetSlotLabelByIndex(0, TEXT("Login"), &LeftSoftkeyCmd);
+        SetSlotLabelByIndex(1, TEXT("Exit"), &RightSoftkeyCmd);
     }
     else
     {
-        SetSoftkeyLabel(IDM_SOFTKEY_LEFT, TEXT("Ref"));
-        SetSoftkeyLabel(IDM_SOFTKEY_RIGHT, TEXT("Exit"));
+        SetSlotLabelByIndex(0, TEXT("Ref"), &LeftSoftkeyCmd);
+        SetSlotLabelByIndex(1, TEXT("Exit"), &RightSoftkeyCmd);
     }
+    if (MenuBarWindow != 0)
+        SendMessage(MenuBarWindow, TB_AUTOSIZE, 0, 0);
 }
 
 static void OnLeftSoftkey()
@@ -1164,12 +1155,14 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_HOTKEY:
-        if (wParam == VK_F1 || LOWORD(lParam) == VK_F1 || wParam == IDM_SOFTKEY_LEFT)
+        if (wParam == VK_F1 || LOWORD(lParam) == VK_F1 ||
+            wParam == LeftSoftkeyCmd || wParam == IDM_SOFTKEY_LEFT)
         {
             OnLeftSoftkey();
             return 0;
         }
-        if (wParam == VK_F2 || LOWORD(lParam) == VK_F2 || wParam == IDM_SOFTKEY_RIGHT)
+        if (wParam == VK_F2 || LOWORD(lParam) == VK_F2 ||
+            wParam == RightSoftkeyCmd || wParam == IDM_SOFTKEY_RIGHT)
         {
             OnRightSoftkey();
             return 0;
@@ -1182,14 +1175,14 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         break;
 
     case WM_COMMAND:
-        if (LOWORD(wParam) == IDM_SOFTKEY_LEFT ||
-            ((HWND)lParam == MenuBarWindow && LOWORD(wParam) == 0))
+        if (LOWORD(wParam) == LeftSoftkeyCmd ||
+            LOWORD(wParam) == IDM_SOFTKEY_LEFT)
         {
             OnLeftSoftkey();
             return 0;
         }
-        if (LOWORD(wParam) == IDM_SOFTKEY_RIGHT ||
-            ((HWND)lParam == MenuBarWindow && LOWORD(wParam) == 1))
+        if (LOWORD(wParam) == RightSoftkeyCmd ||
+            LOWORD(wParam) == IDM_SOFTKEY_RIGHT)
         {
             OnRightSoftkey();
             return 0;
