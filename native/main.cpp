@@ -91,6 +91,10 @@ static HWND EditButton;
 static HWND DeleteButton;
 static HWND LogoutButton;
 
+static WNDPROC OrigProxyEditProc = 0;
+static WNDPROC OrigTokenEditProc = 0;
+static WNDPROC OrigMessageEditProc = 0;
+
 static bool UpdatingLists = false;
 static bool InChatView = false;
 static bool SendReplyPing = true;
@@ -116,6 +120,7 @@ static void ToggleReplyPing();
 static void Logout();
 static void PromptQuit();
 static void UpdateSoftkeys();
+static void CycleFocus(BOOL previous);
 
 static TString Utf8ToWide(const std::string& input)
 {
@@ -253,6 +258,45 @@ static HWND AddControl(const TCHAR* type, const TCHAR* text, DWORD style,
                         AppInstance, 0);
 }
 
+static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
+                                         WPARAM wParam, LPARAM lParam)
+{
+    if (msg == WM_KEYDOWN)
+    {
+        if (wParam == VK_UP)
+        {
+            CycleFocus(TRUE);
+            return 0;
+        }
+        if (wParam == VK_DOWN)
+        {
+            CycleFocus(FALSE);
+            return 0;
+        }
+        if (wParam == VK_RETURN)
+        {
+            if (hwnd == ProxyEdit || hwnd == TokenEdit)
+            {
+                Login();
+                return 0;
+            }
+            if (hwnd == MessageEdit)
+            {
+                SendChatMessage(false);
+                return 0;
+            }
+        }
+    }
+
+    if (hwnd == ProxyEdit && OrigProxyEditProc)
+        return CallWindowProc(OrigProxyEditProc, hwnd, msg, wParam, lParam);
+    if (hwnd == TokenEdit && OrigTokenEditProc)
+        return CallWindowProc(OrigTokenEditProc, hwnd, msg, wParam, lParam);
+    if (hwnd == MessageEdit && OrigMessageEditProc)
+        return CallWindowProc(OrigMessageEditProc, hwnd, msg, wParam, lParam);
+    return DefWindowProc(hwnd, msg, wParam, lParam);
+}
+
 static void SetStatus(const std::string& value)
 {
     if (StatusText != 0)
@@ -276,42 +320,53 @@ static void CreateSoftkeyBar(HWND window)
     mbi.hwndParent = window;
     mbi.dwFlags = SHCMBF_EMPTYBAR;
     mbi.hInstRes = AppInstance;
-    if (SHCreateMenuBar(&mbi))
-        MenuBarWindow = mbi.hwndMB;
-}
-
-static void SetSoftkeyLabel(int buttonIndex, const TCHAR* text, int commandId)
-{
-    if (MenuBarWindow == 0) return;
-    int count = (int)SendMessage(MenuBarWindow, TB_BUTTONCOUNT, 0, 0);
-    if (buttonIndex < 0 || buttonIndex >= count) return;
-
-    TBBUTTON btn;
-    ZeroMemory(&btn, sizeof(btn));
-    if (!SendMessage(MenuBarWindow, TB_GETBUTTON, buttonIndex, (LPARAM)&btn))
+    if (!SHCreateMenuBar(&mbi) || mbi.hwndMB == 0)
         return;
 
+    MenuBarWindow = mbi.hwndMB;
+
+    TBBUTTON leftBtn;
+    ZeroMemory(&leftBtn, sizeof(leftBtn));
+    leftBtn.iBitmap = I_IMAGENONE;
+    leftBtn.idCommand = IDM_SOFTKEY_LEFT;
+    leftBtn.fsState = TBSTATE_ENABLED;
+    leftBtn.fsStyle = TBSTYLE_BUTTON | TBSTYLE_AUTOSIZE;
+    leftBtn.iString = (INT_PTR)TEXT("Login");
+    SendMessage(MenuBarWindow, TB_INSERTBUTTON, 0, (LPARAM)&leftBtn);
+
+    TBBUTTON rightBtn;
+    ZeroMemory(&rightBtn, sizeof(rightBtn));
+    rightBtn.iBitmap = I_IMAGENONE;
+    rightBtn.idCommand = IDM_SOFTKEY_RIGHT;
+    rightBtn.fsState = TBSTATE_ENABLED;
+    rightBtn.fsStyle = TBSTYLE_BUTTON | TBSTYLE_AUTOSIZE;
+    rightBtn.iString = (INT_PTR)TEXT("Quit");
+    SendMessage(MenuBarWindow, TB_INSERTBUTTON, 1, (LPARAM)&rightBtn);
+}
+
+static void SetSoftkeyLabel(int commandId, const TCHAR* text)
+{
+    if (MenuBarWindow == 0) return;
     TBBUTTONINFO tbbi;
     ZeroMemory(&tbbi, sizeof(tbbi));
     tbbi.cbSize = sizeof(tbbi);
-    tbbi.dwMask = TBIF_TEXT | TBIF_COMMAND | TBIF_STATE;
-    tbbi.idCommand = commandId;
+    tbbi.dwMask = TBIF_TEXT | TBIF_STATE;
     tbbi.fsState = TBSTATE_ENABLED;
     tbbi.pszText = (LPTSTR)text;
-    SendMessage(MenuBarWindow, TB_SETBUTTONINFO, btn.idCommand, (LPARAM)&tbbi);
+    SendMessage(MenuBarWindow, TB_SETBUTTONINFO, commandId, (LPARAM)&tbbi);
 }
 
 static void UpdateSoftkeys()
 {
     if (!InChatView)
     {
-        SetSoftkeyLabel(0, TEXT("Login"), IDM_SOFTKEY_LEFT);
-        SetSoftkeyLabel(1, TEXT("Quit"), IDM_SOFTKEY_RIGHT);
+        SetSoftkeyLabel(IDM_SOFTKEY_LEFT, TEXT("Login"));
+        SetSoftkeyLabel(IDM_SOFTKEY_RIGHT, TEXT("Quit"));
     }
     else
     {
-        SetSoftkeyLabel(0, TEXT("Ref"), IDM_SOFTKEY_LEFT);
-        SetSoftkeyLabel(1, TEXT("Quit"), IDM_SOFTKEY_RIGHT);
+        SetSoftkeyLabel(IDM_SOFTKEY_LEFT, TEXT("Ref"));
+        SetSoftkeyLabel(IDM_SOFTKEY_RIGHT, TEXT("Quit"));
     }
 }
 
@@ -1039,6 +1094,13 @@ static void CreateControls(HWND window)
                              WS_TABSTOP, ID_DELETE, window);
     LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON |
                              WS_TABSTOP, ID_LOGOUT, window);
+
+    OrigProxyEditProc = (WNDPROC)SetWindowLong(ProxyEdit, GWL_WNDPROC,
+                                               (LONG)EditSubclassProc);
+    OrigTokenEditProc = (WNDPROC)SetWindowLong(TokenEdit, GWL_WNDPROC,
+                                               (LONG)EditSubclassProc);
+    OrigMessageEditProc = (WNDPROC)SetWindowLong(MessageEdit, GWL_WNDPROC,
+                                                 (LONG)EditSubclassProc);
 
     std::string loadedProxy = Storage::LoadProxy();
     if (loadedProxy.empty()) loadedProxy = DefaultTlspProxy;
