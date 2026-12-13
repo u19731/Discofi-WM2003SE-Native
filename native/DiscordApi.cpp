@@ -5,6 +5,50 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const char* kBrowserUserAgent =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36";
+
+static std::string SanitizeTokenHeader(const std::string& rawToken)
+{
+    std::string token = rawToken;
+    if (token.size() >= 3 &&
+        (unsigned char)token[0] == 0xEF &&
+        (unsigned char)token[1] == 0xBB &&
+        (unsigned char)token[2] == 0xBF)
+    {
+        token.erase(0, 3);
+    }
+
+    size_t start = 0;
+    while (start < token.size() &&
+           (token[start] == ' ' || token[start] == '\t' ||
+            token[start] == '\r' || token[start] == '\n'))
+    {
+        ++start;
+    }
+
+    size_t end = token.size();
+    while (end > start &&
+           (token[end - 1] == ' ' || token[end - 1] == '\t' ||
+            token[end - 1] == '\r' || token[end - 1] == '\n'))
+    {
+        --end;
+    }
+
+    token = token.substr(start, end - start);
+
+    if (token.size() >= 2 &&
+        ((token[0] == '"' && token[token.size() - 1] == '"') ||
+         (token[0] == '\'' && token[token.size() - 1] == '\'')))
+    {
+        token = token.substr(1, token.size() - 2);
+    }
+
+    return token;
+}
+
 static std::string Lower(const std::string& value)
 {
     std::string result(value);
@@ -59,7 +103,8 @@ static std::string DecodeChunked(const std::string& input)
 }
 
 DiscordApi::DiscordApi(const std::string& proxy, const std::string& token)
-    : proxy_(proxy.empty() ? "http://127.0.0.1:80" : proxy), token_(token)
+    : proxy_(proxy.empty() ? "http://127.0.0.1:80" : proxy),
+      token_(SanitizeTokenHeader(token))
 {
     if (proxy_.compare(0, 7, "http://") != 0)
         throw std::string("The local proxy URL must begin with http://.");
@@ -116,7 +161,7 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
     std::string request = std::string(method) + " " + fullUrl + " HTTP/1.1\r\n";
     request += "Host: discord.com\r\n";
     request += "Accept: application/json\r\n";
-    request += "User-Agent: Discofi-WM2003SE-Native/1.0\r\n";
+    request += std::string("User-Agent: ") + kBrowserUserAgent + "\r\n";
     request += "Connection: close\r\n";
     if (!token_.empty()) request += "Authorization: " + token_ + "\r\n";
     if (jsonBody != 0)
