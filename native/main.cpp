@@ -18,6 +18,18 @@ type_info::~type_info() {}
 #ifndef VK_TSOFT2
 #define VK_TSOFT2 0x71
 #endif
+#ifndef VK_APP1
+#define VK_APP1 0xC1
+#endif
+#ifndef VK_APP2
+#define VK_APP2 0xC2
+#endif
+#ifndef VK_APP3
+#define VK_APP3 0xC3
+#endif
+#ifndef VK_APP4
+#define VK_APP4 0xC4
+#endif
 
 #include "DiscordApi.hpp"
 #include "Storage.hpp"
@@ -53,6 +65,7 @@ enum ControlId
     ID_TOKEN_LABEL,
     ID_TOKEN,
     ID_IMPORT_TOKEN,
+    ID_LOGIN,
     ID_STATUS,
     ID_GUILDS,
     ID_CHANNELS,
@@ -69,7 +82,13 @@ enum ControlId
     ID_DELETE,
     ID_LOGOUT,
     ID_SOFT_LEFT = 301,
-    ID_SOFT_RIGHT = 302
+    ID_SOFT_RIGHT = 302,
+    ID_HK_LEFT_F1 = 311,
+    ID_HK_RIGHT_F2 = 312,
+    ID_MENU_PREFS = 401,
+    ID_MENU_ABOUT = 402,
+    ID_MENU_REFRESH = 403,
+    ID_MENU_LOGOUT = 404
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
@@ -84,6 +103,7 @@ static HWND ProxyEdit;
 static HWND TokenLabel;
 static HWND TokenEdit;
 static HWND ImportTokenButton;
+static HWND LoginButton;
 static HWND StatusText;
 static HWND GuildList;
 static HWND ChannelList;
@@ -111,9 +131,13 @@ static WNDPROC OrigMessageListProc = 0;
 static bool UpdatingLists = false;
 static bool InChatView = false;
 static bool SendReplyPing = true;
+static bool Use12hTime = false;
+static int MessageLoadCount = 20;
+static bool AutoSendTyping = true;
 static DWORD LastTypingTick = 0;
 static std::string CurrentToken;
 static std::string CurrentProxy = DefaultTlspProxy;
+static std::string LoggedInUsername;
 static std::vector<Guild> Guilds;
 static std::vector<Channel> Channels;
 static std::vector<Message> Messages;
@@ -130,12 +154,16 @@ static void EditMessage();
 static void DeleteMessage();
 static void SendTypingIndicator();
 static void ToggleReplyPing();
+static void ShowPreferences();
+static void ShowAbout();
 static void Logout();
 static void PromptQuit();
 static void UpdateSoftkeys();
+static void UpdateButtonCursorHighlight(HWND focused);
 static void CycleFocus(BOOL previous);
 static void OnLeftSoftkey();
 static void OnRightSoftkey();
+static bool InterceptSoftkey(WPARAM key);
 static bool RunCommandId(int cmdId);
 static bool HandleSmartphoneKeyDown(WPARAM key);
 
@@ -206,6 +234,22 @@ static std::string TrimAndCapToken(const std::string& raw)
     return trimmed;
 }
 
+static std::string TrimProxyUrl(const std::string& raw)
+{
+    size_t start = 0;
+    while (start < raw.size() &&
+           (raw[start] == ' ' || raw[start] == '\t' ||
+            raw[start] == '\r' || raw[start] == '\n'))
+        ++start;
+    size_t end = raw.size();
+    while (end > start &&
+           (raw[end - 1] == ' ' || raw[end - 1] == '\t' ||
+            raw[end - 1] == '\r' || raw[end - 1] == '\n' ||
+            raw[end - 1] == '/'))
+        --end;
+    return raw.substr(start, end - start);
+}
+
 static unsigned __int64 ParseSnowflake(const std::string& idStr)
 {
     unsigned __int64 value = 0;
@@ -235,8 +279,18 @@ static std::string FormatSnowflakeTime(const std::string& idStr)
     SYSTEMTIME st;
     if (!FileTimeToSystemTime(&localFt, &st)) return "";
 
-    char buf[16];
-    sprintf(buf, "%02u:%02u", (unsigned int)st.wHour, (unsigned int)st.wMinute);
+    char buf[20];
+    if (Use12hTime)
+    {
+        int hour12 = (int)st.wHour % 12;
+        if (hour12 == 0) hour12 = 12;
+        const char* ampm = (st.wHour >= 12) ? "PM" : "AM";
+        sprintf(buf, "%d:%02u %s", hour12, (unsigned int)st.wMinute, ampm);
+    }
+    else
+    {
+        sprintf(buf, "%02u:%02u", (unsigned int)st.wHour, (unsigned int)st.wMinute);
+    }
     return std::string(buf);
 }
 
@@ -281,6 +335,31 @@ static void SetStatus(const std::string& value)
     {
         TString wide(Utf8ToWide(value));
         SetWindowText(StatusText, wide.c_str());
+        InvalidateRect(StatusText, 0, TRUE);
+        UpdateWindow(StatusText);
+    }
+}
+
+static void UpdateButtonCursorHighlight(HWND focused)
+{
+    if (ImportTokenButton != 0)
+    {
+        SetWindowText(ImportTokenButton,
+                      focused == ImportTokenButton ? TEXT("[File]") : TEXT("File"));
+        InvalidateRect(ImportTokenButton, 0, TRUE);
+    }
+    if (LoginButton != 0)
+    {
+        SetWindowText(LoginButton,
+                      focused == LoginButton ? TEXT("[Login]") : TEXT("Login"));
+        InvalidateRect(LoginButton, 0, TRUE);
+    }
+    if (!InChatView && StatusText != 0)
+    {
+        if (focused == ImportTokenButton)
+            SetStatus("Cursor: [File] (load token.txt)");
+        else if (focused == LoginButton)
+            SetStatus("Cursor: [Login] (connect via TLSP)");
     }
 }
 
@@ -292,21 +371,45 @@ static void OnLeftSoftkey()
 
 static void OnRightSoftkey()
 {
-    if (!InChatView)
+    if (MainWindow == 0) return;
+    HMENU menu = CreatePopupMenu();
+    if (menu == 0) return;
+
+    AppendMenu(menu, MF_STRING, ID_MENU_PREFS, TEXT("Preferences"));
+    AppendMenu(menu, MF_STRING, ID_MENU_ABOUT, TEXT("About"));
+    if (InChatView)
     {
-        SetStatus("Login pressed...");
-        Login();
+        AppendMenu(menu, MF_SEPARATOR, 0, 0);
+        AppendMenu(menu, MF_STRING, ID_MENU_REFRESH, TEXT("Refresh"));
+        AppendMenu(menu, MF_STRING, ID_MENU_LOGOUT, TEXT("Logout"));
     }
-    else if (SelectedChannel >= 0)
+
+    RECT client;
+    GetClientRect(MainWindow, &client);
+    POINT pt;
+    pt.x = client.right - 2;
+    pt.y = client.bottom - 22;
+    ClientToScreen(MainWindow, &pt);
+
+    SetStatus("Menu open...");
+    TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+                   pt.x, pt.y, 0, MainWindow, 0);
+    DestroyMenu(menu);
+}
+
+static bool InterceptSoftkey(WPARAM key)
+{
+    if (key == VK_TSOFT1 || key == VK_F1 || key == VK_APP1 || key == VK_APP2)
     {
-        SetStatus("Ref pressed...");
-        LoadMessages("", "", true);
+        OnLeftSoftkey();
+        return true;
     }
-    else
+    if (key == VK_TSOFT2 || key == VK_F2 || key == VK_APP3 || key == VK_APP4)
     {
-        SetStatus("Ref pressed...");
-        LoadGuilds();
+        OnRightSoftkey();
+        return true;
     }
+    return false;
 }
 
 static bool IsEditControl(HWND hwnd)
@@ -316,13 +419,13 @@ static bool IsEditControl(HWND hwnd)
 
 static bool IsButtonControl(HWND hwnd)
 {
-    return hwnd == ImportTokenButton || hwnd == OlderButton ||
-           hwnd == NewerButton || hwnd == RefreshButton ||
-           hwnd == TypingButton || hwnd == SendButton ||
-           hwnd == ReplyButton || hwnd == PingButton ||
-           hwnd == EditButton || hwnd == DeleteButton ||
-           hwnd == LogoutButton || hwnd == LeftSoftButton ||
-           hwnd == RightSoftButton;
+    return hwnd == ImportTokenButton || hwnd == LoginButton ||
+           hwnd == OlderButton || hwnd == NewerButton ||
+           hwnd == RefreshButton || hwnd == TypingButton ||
+           hwnd == SendButton || hwnd == ReplyButton ||
+           hwnd == PingButton || hwnd == EditButton ||
+           hwnd == DeleteButton || hwnd == LogoutButton ||
+           hwnd == LeftSoftButton || hwnd == RightSoftButton;
 }
 
 static bool RunCommandId(int cmdId)
@@ -330,10 +433,29 @@ static bool RunCommandId(int cmdId)
     switch (cmdId)
     {
     case ID_SOFT_LEFT:
+    case ID_HK_LEFT_F1:
         OnLeftSoftkey();
         return true;
     case ID_SOFT_RIGHT:
+    case ID_HK_RIGHT_F2:
         OnRightSoftkey();
+        return true;
+    case ID_MENU_PREFS:
+        ShowPreferences();
+        return true;
+    case ID_MENU_ABOUT:
+        ShowAbout();
+        return true;
+    case ID_MENU_REFRESH:
+        if (SelectedChannel >= 0) LoadMessages("", "", true);
+        else LoadGuilds();
+        return true;
+    case ID_MENU_LOGOUT:
+        Logout();
+        return true;
+    case ID_LOGIN:
+        SetStatus("Login pressed...");
+        Login();
         return true;
     case ID_IMPORT_TOKEN:
         SetStatus("File pressed...");
@@ -395,8 +517,14 @@ static bool RunCommandId(int cmdId)
 static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
                                            WPARAM wParam, LPARAM lParam)
 {
-    if (msg == WM_KEYDOWN)
+    if (msg == WM_SETFOCUS)
     {
+        UpdateButtonCursorHighlight(hwnd);
+    }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+    {
+        if (InterceptSoftkey(wParam))
+            return 0;
         if (wParam == VK_RETURN || wParam == VK_SPACE)
         {
             RunCommandId(GetDlgCtrlID(hwnd));
@@ -412,16 +540,6 @@ static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
             CycleFocus(FALSE);
             return 0;
         }
-        if (wParam == VK_TSOFT1 || wParam == VK_F1)
-        {
-            OnLeftSoftkey();
-            return 0;
-        }
-        if (wParam == VK_TSOFT2 || wParam == VK_F2)
-        {
-            OnRightSoftkey();
-            return 0;
-        }
     }
     if (OrigButtonProc)
         return CallWindowProc(OrigButtonProc, hwnd, msg, wParam, lParam);
@@ -431,19 +549,8 @@ static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
 static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                                          WPARAM wParam, LPARAM lParam)
 {
-    if (msg == WM_KEYDOWN)
-    {
-        if (wParam == VK_TSOFT1 || wParam == VK_F1)
-        {
-            OnLeftSoftkey();
-            return 0;
-        }
-        if (wParam == VK_TSOFT2 || wParam == VK_F2)
-        {
-            OnRightSoftkey();
-            return 0;
-        }
-    }
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && InterceptSoftkey(wParam))
+        return 0;
     if (hwnd == GuildList && OrigGuildListProc)
         return CallWindowProc(OrigGuildListProc, hwnd, msg, wParam, lParam);
     if (hwnd == ChannelList && OrigChannelListProc)
@@ -456,8 +563,14 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
 static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
                                          WPARAM wParam, LPARAM lParam)
 {
-    if (msg == WM_KEYDOWN)
+    if (msg == WM_SETFOCUS)
     {
+        UpdateButtonCursorHighlight(hwnd);
+    }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+    {
+        if (InterceptSoftkey(wParam))
+            return 0;
         if (wParam == VK_UP)
         {
             CycleFocus(TRUE);
@@ -466,16 +579,6 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
         if (wParam == VK_DOWN)
         {
             CycleFocus(FALSE);
-            return 0;
-        }
-        if (wParam == VK_TSOFT1 || wParam == VK_F1)
-        {
-            OnLeftSoftkey();
-            return 0;
-        }
-        if (wParam == VK_TSOFT2 || wParam == VK_F2)
-        {
-            OnRightSoftkey();
             return 0;
         }
         if (wParam == VK_RETURN)
@@ -510,18 +613,36 @@ static void HideCloseButton(HWND window)
         SHDoneButton(window, SHDB_HIDE);
 }
 
+static void RegisterSoftkeyHotkeys(HWND window)
+{
+    if (window == 0) return;
+    RegisterHotKey(window, ID_SOFT_LEFT, 0, VK_TSOFT1);
+    RegisterHotKey(window, ID_SOFT_RIGHT, 0, VK_TSOFT2);
+    RegisterHotKey(window, ID_HK_LEFT_F1, 0, VK_F1);
+    RegisterHotKey(window, ID_HK_RIGHT_F2, 0, VK_F2);
+}
+
+static void UnregisterSoftkeyHotkeys(HWND window)
+{
+    if (window == 0) return;
+    UnregisterHotKey(window, ID_SOFT_LEFT);
+    UnregisterHotKey(window, ID_SOFT_RIGHT);
+    UnregisterHotKey(window, ID_HK_LEFT_F1);
+    UnregisterHotKey(window, ID_HK_RIGHT_F2);
+}
+
 static void UpdateSoftkeys()
 {
     if (LeftSoftButton != 0)
         SetWindowText(LeftSoftButton, TEXT("Exit"));
     if (RightSoftButton != 0)
-        SetWindowText(RightSoftButton, !InChatView ? TEXT("Login") : TEXT("Ref"));
+        SetWindowText(RightSoftButton, TEXT("Menu"));
 }
 
 static void BuildFocusOrder(std::vector<HWND>& out)
 {
     out.clear();
-    HWND candidates[16];
+    HWND candidates[17];
     int count = 0;
 
     if (!InChatView)
@@ -529,6 +650,7 @@ static void BuildFocusOrder(std::vector<HWND>& out)
         candidates[count++] = ProxyEdit;
         candidates[count++] = TokenEdit;
         candidates[count++] = ImportTokenButton;
+        candidates[count++] = LoginButton;
         candidates[count++] = LeftSoftButton;
         candidates[count++] = RightSoftButton;
     }
@@ -589,23 +711,15 @@ static void CycleFocus(BOOL previous)
         nextIdx = (found + 1) % n;
 
     SetFocus(order[nextIdx]);
+    UpdateButtonCursorHighlight(order[nextIdx]);
 }
 
 static bool HandleSmartphoneKeyDown(WPARAM key)
 {
+    if (InterceptSoftkey(key))
+        return true;
+
     HWND focused = GetFocus();
-
-    if (key == VK_TSOFT1 || key == VK_F1)
-    {
-        OnLeftSoftkey();
-        return true;
-    }
-
-    if (key == VK_TSOFT2 || key == VK_F2)
-    {
-        OnRightSoftkey();
-        return true;
-    }
 
     if (key == VK_TAB)
     {
@@ -713,6 +827,7 @@ static void ShowLogin()
     ShowWindow(TokenLabel, SW_SHOW);
     ShowWindow(TokenEdit, SW_SHOW);
     ShowWindow(ImportTokenButton, SW_SHOW);
+    ShowWindow(LoginButton, SW_SHOW);
     ShowWindow(StatusText, SW_SHOW);
     ShowWindow(LeftSoftButton, SW_SHOW);
     ShowWindow(RightSoftButton, SW_SHOW);
@@ -733,7 +848,8 @@ static void ShowLogin()
     ShowWindow(LogoutButton, SW_HIDE);
 
     UpdateSoftkeys();
-    SetStatus("TLSP: 127.0.0.1:80 | Exit or Login.");
+    UpdateButtonCursorHighlight(ProxyEdit);
+    SetStatus("TLSP: 127.0.0.1:80 | File / Login / Menu");
     if (ProxyEdit) SetFocus(ProxyEdit);
 }
 
@@ -746,6 +862,7 @@ static void ShowChat()
     ShowWindow(TokenLabel, SW_HIDE);
     ShowWindow(TokenEdit, SW_HIDE);
     ShowWindow(ImportTokenButton, SW_HIDE);
+    ShowWindow(LoginButton, SW_HIDE);
 
     ShowWindow(GuildList, SW_SHOW);
     ShowWindow(ChannelList, SW_SHOW);
@@ -765,7 +882,10 @@ static void ShowChat()
     ShowWindow(RightSoftButton, SW_SHOW);
 
     UpdateSoftkeys();
-    SetStatus("Loading servers...");
+    if (!LoggedInUsername.empty())
+        SetStatus("Logged in as " + LoggedInUsername + "...");
+    else
+        SetStatus("Loading servers...");
     if (GuildList) SetFocus(GuildList);
 }
 
@@ -942,8 +1062,14 @@ static void LoadMessages(const std::string& paginationType,
         SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
         const Channel& channel = Channels[SelectedChannel];
 
-        std::string path = std::string("/channels/") + channel.id +
-                         "/messages?limit=25";
+        int countLimit = MessageLoadCount;
+        if (countLimit < 1) countLimit = 1;
+        if (countLimit > 100) countLimit = 100;
+
+        char limitBuf[32];
+        sprintf(limitBuf, "/channels/%s/messages?limit=%d",
+                channel.id.c_str(), countLimit);
+        std::string path(limitBuf);
         if (!paginationType.empty() && !anchorId.empty())
             path += "&" + paginationType + "=" + anchorId;
 
@@ -1008,6 +1134,49 @@ static void ToggleReplyPing()
     SetStatus(SendReplyPing ? "Reply ping ON." : "Reply ping OFF.");
 }
 
+static void ShowPreferences()
+{
+    int res = MessageBox(
+        MainWindow,
+        TEXT("Toggle 12-hour time format?\r\n(Yes = 12h AM/PM, No = 24h)"),
+        TEXT("Preferences - Time Format"),
+        MB_YESNO | MB_ICONQUESTION);
+    Use12hTime = (res == IDYES);
+
+    res = MessageBox(
+        MainWindow,
+        TEXT("Send typing indicator when sending messages?"),
+        TEXT("Preferences - Typing"),
+        MB_YESNO | MB_ICONQUESTION);
+    AutoSendTyping = (res == IDYES);
+
+    if (MessageLoadCount == 20)
+        MessageLoadCount = 40;
+    else if (MessageLoadCount == 40)
+        MessageLoadCount = 10;
+    else
+        MessageLoadCount = 20;
+
+    char buf[128];
+    sprintf(buf, "Prefs: %s | Load=%d | Typ=%s",
+            Use12hTime ? "12h" : "24h",
+            MessageLoadCount,
+            AutoSendTyping ? "On" : "Off");
+    SetStatus(buf);
+    if (InChatView && SelectedChannel >= 0)
+        LoadMessages("", "", true);
+}
+
+static void ShowAbout()
+{
+    MessageBox(
+        MainWindow,
+        TEXT("Discofi Native\r\nWM2003SE / Smartphone\r\nBased on gtrxac Discord client"),
+        TEXT("About Discofi"),
+        MB_OK | MB_ICONINFORMATION);
+    SetStatus("About shown.");
+}
+
 static void ImportTokenFromFile()
 {
     try
@@ -1056,29 +1225,83 @@ static void ImportTokenFromFile()
     }
 }
 
+static std::string FormatApiLoginError(const std::string& rawError)
+{
+    if (rawError.empty())
+        return "Unable to reach TLSP proxy or Discord API.";
+    if (rawError.find("captcha") != std::string::npos ||
+        rawError.find("CAPTCHA") != std::string::npos)
+        return "A CAPTCHA was received from Discord.";
+    return rawError;
+}
+
+static void ShowLoginError(const std::string& reason)
+{
+    std::string formatted = FormatApiLoginError(reason);
+    SetStatus("Login fail: " + formatted);
+    TString wideMsg(Utf8ToWide(formatted));
+    MessageBox(MainWindow, wideMsg.c_str(), TEXT("Login Failed"),
+               MB_OK | MB_ICONERROR);
+}
+
+static std::string FetchLoggedInUserLabel(const JsonValue& me)
+{
+    std::string display = JsonString(me, "global_name", "");
+    if (display.empty())
+        display = JsonString(me, "username", "");
+    if (display.empty())
+        display = JsonString(me, "id", "");
+    if (display.empty())
+        display = "Account";
+    return display;
+}
+
 static void Login()
 {
     try
     {
-        CurrentProxy = WideToUtf8(ReadControl(ProxyEdit));
+        CurrentProxy = TrimProxyUrl(WideToUtf8(ReadControl(ProxyEdit)));
         CurrentToken = TrimAndCapToken(WideToUtf8(ReadControl(TokenEdit)));
-        if (CurrentToken.empty()) throw std::string("Enter a Discord token.");
+        if (CurrentProxy.empty())
+            CurrentProxy = DefaultTlspProxy;
+
+        if (CurrentToken.empty())
+        {
+            ShowLoginError("Enter a Discord token or import token.txt.");
+            return;
+        }
         if (!HasValidTokenPrefix(CurrentToken))
-            throw std::string("Token format looks invalid.");
-        if (CurrentProxy.empty()) CurrentProxy = DefaultTlspProxy;
+        {
+            ShowLoginError("Token format looks invalid.");
+            return;
+        }
+
         TString wideProxy(Utf8ToWide(CurrentProxy));
         TString wideToken(Utf8ToWide(CurrentToken));
         SetWindowText(ProxyEdit, wideProxy.c_str());
         SetWindowText(TokenEdit, wideToken.c_str());
 
         SetStatus("Connecting via TLSP proxy...");
-        DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me");
+        JsonValue me = DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me");
+        LoggedInUsername = FetchLoggedInUserLabel(me);
+
         Storage::SaveProxy(CurrentProxy);
         Storage::SaveToken(CurrentToken);
         ShowChat();
         LoadGuilds();
     }
-    catch (const std::string& error) { SetStatus(error); }
+    catch (const std::string& error)
+    {
+        ShowLoginError(error);
+    }
+    catch (const char* error)
+    {
+        ShowLoginError(error ? std::string(error) : std::string("Login error."));
+    }
+    catch (...)
+    {
+        ShowLoginError("Unexpected error during login.");
+    }
 }
 
 static void SendChatMessage(bool asReply)
@@ -1102,7 +1325,8 @@ static void SendChatMessage(bool asReply)
         }
         body += "}";
 
-        SendTypingIndicator();
+        if (AutoSendTyping)
+            SendTypingIndicator();
         const Channel& channel = Channels[SelectedChannel];
         DiscordApi(CurrentProxy, CurrentToken).Post(
             std::string("/channels/") + channel.id + "/messages", body);
@@ -1162,6 +1386,7 @@ static void Logout()
     {
         Storage::SaveToken("");
         CurrentToken = "";
+        LoggedInUsername = "";
         SetWindowText(TokenEdit, TEXT(""));
         ShowLogin();
     }
@@ -1195,11 +1420,14 @@ static void Layout(HWND window)
     MoveWindow(LeftSoftButton, 0, softTop, halfW, softHeight, TRUE);
     MoveWindow(RightSoftButton, halfW, softTop, width - halfW, softHeight, TRUE);
 
+    int btnW = (width - margin * 2 - 4) / 2;
     MoveWindow(ProxyLabel, margin, 4, width - margin * 2, 16, TRUE);
     MoveWindow(ProxyEdit, margin, 21, width - margin * 2, editHeight, TRUE);
     MoveWindow(TokenLabel, margin, 44, width - margin * 2, 16, TRUE);
     MoveWindow(TokenEdit, margin, 61, width - margin * 2, editHeight, TRUE);
-    MoveWindow(ImportTokenButton, margin, 85, width - margin * 2, 22, TRUE);
+    MoveWindow(ImportTokenButton, margin, 85, btnW, 22, TRUE);
+    MoveWindow(LoginButton, margin + btnW + 4, 85,
+               width - margin - (margin + btnW + 4), 22, TRUE);
     MoveWindow(StatusText, margin, 111, width - margin * 2, 34, TRUE);
 
     MoveWindow(GuildList, margin, 2, width - margin * 2, row, TRUE);
@@ -1257,6 +1485,8 @@ static void CreateControls(HWND window)
     ImportTokenButton = AddControl(TEXT("BUTTON"), TEXT("File"),
                                    BS_PUSHBUTTON | WS_TABSTOP,
                                    ID_IMPORT_TOKEN, window);
+    LoginButton = AddControl(TEXT("BUTTON"), TEXT("Login"),
+                           BS_PUSHBUTTON | WS_TABSTOP, ID_LOGIN, window);
     StatusText = AddControl(TEXT("STATIC"), TEXT(""), SS_LEFT, ID_STATUS, window);
     GuildList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
                           WS_VSCROLL | WS_TABSTOP, ID_GUILDS, window);
@@ -1289,10 +1519,11 @@ static void CreateControls(HWND window)
                              WS_TABSTOP, ID_LOGOUT, window);
     LeftSoftButton = AddControl(TEXT("BUTTON"), TEXT("Exit"), BS_PUSHBUTTON |
                                 WS_TABSTOP, ID_SOFT_LEFT, window);
-    RightSoftButton = AddControl(TEXT("BUTTON"), TEXT("Login"), BS_PUSHBUTTON |
+    RightSoftButton = AddControl(TEXT("BUTTON"), TEXT("Menu"), BS_PUSHBUTTON |
                                  WS_TABSTOP, ID_SOFT_RIGHT, window);
 
     AttachButtonSubclass(ImportTokenButton);
+    AttachButtonSubclass(LoginButton);
     AttachButtonSubclass(OlderButton);
     AttachButtonSubclass(NewerButton);
     AttachButtonSubclass(RefreshButton);
@@ -1340,9 +1571,11 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_CREATE:
         MainWindow = window;
         HideCloseButton(window);
+        RegisterSoftkeyHotkeys(window);
         try { CreateControls(window); }
         catch (const std::string& error)
         {
+            UnregisterSoftkeyHotkeys(window);
             TString errWide(Utf8ToWide(error));
             MessageBox(window, errWide.c_str(), TEXT("Discofi"),
                        MB_OK | MB_ICONERROR);
@@ -1352,7 +1585,10 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
 
     case WM_ACTIVATE:
         if (LOWORD(wParam) != WA_INACTIVE)
+        {
             HideCloseButton(window);
+            RegisterSoftkeyHotkeys(window);
+        }
         break;
 
     case WM_SIZE:
@@ -1360,11 +1596,14 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_HOTKEY:
-        if (HandleSmartphoneKeyDown((WPARAM)HIWORD(lParam)))
+        if (RunCommandId((int)wParam))
+            return 0;
+        if (InterceptSoftkey((WPARAM)HIWORD(lParam)))
             return 0;
         break;
 
     case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
         if (HandleSmartphoneKeyDown(wParam))
             return 0;
         break;
@@ -1386,6 +1625,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_DESTROY:
+        UnregisterSoftkeyHotkeys(window);
         PostQuitMessage(0);
         return 0;
     }
