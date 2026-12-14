@@ -12,9 +12,14 @@
 type_info::~type_info() {}
 #endif
 
-#ifndef DISCOFI_APP_VERSION_A
-#define DISCOFI_APP_VERSION_A "BETA"
+#define DISCOFI_STR_HELPER(x) #x
+#define DISCOFI_STR(x) DISCOFI_STR_HELPER(x)
+
+#ifndef DISCOFI_VERSION_TOKEN
+#define DISCOFI_VERSION_TOKEN BETA
 #endif
+
+#define DISCOFI_APP_VERSION_A DISCOFI_STR(DISCOFI_VERSION_TOKEN)
 
 #ifndef VK_TSOFT1
 #define VK_TSOFT1 0x70
@@ -1656,8 +1661,8 @@ static void ShowPreferences()
 static void ShowAbout()
 {
     std::string aboutUtf8 = std::string("Discofi Native ") + DISCOFI_APP_VERSION_A +
-                       "\r\nBuilt: " __DATE__ +
-                       "\r\nWM2003SE Smartphone\r\nGPRS / TLSP HTTP mode";
+                           "\r\nBuilt: " __DATE__ +
+                           "\r\nWM2003SE Smartphone\r\nGPRS / TLSP HTTP mode";
     try
     {
         TString wideAbout = Utf8ToWide(aboutUtf8);
