@@ -52,6 +52,8 @@ type_info::~type_info() {}
 #define WM_SYSCOLORCHANGE 0x0015
 #endif
 
+#define WM_ASYNC_DONE (WM_APP + 1)
+
 #include "DiscordApi.hpp"
 #include "Storage.hpp"
 
@@ -77,6 +79,28 @@ struct Message
     std::string author;
     std::string content;
     std::string replyToId;
+};
+
+enum AsyncOpType
+{
+    ASYNC_NONE = 0,
+    ASYNC_GUILDS,
+    ASYNC_CHANNELS,
+    ASYNC_MESSAGES,
+    ASYNC_SEND,
+    ASYNC_EDIT,
+    ASYNC_DELETE
+};
+
+struct AsyncJobResult
+{
+    AsyncOpType op;
+    bool ok;
+    std::string error;
+    std::vector<Guild> guilds;
+    std::vector<Channel> channels;
+    std::vector<Message> messages;
+    bool selectNewest;
 };
 
 enum ControlId
@@ -109,7 +133,10 @@ enum ControlId
     ID_MENU_PREFS = 401,
     ID_MENU_ABOUT = 402,
     ID_MENU_REFRESH = 403,
-    ID_MENU_LOGOUT = 404
+    ID_MENU_NEWER = 404,
+    ID_MENU_TYPING = 405,
+    ID_MENU_PING = 406,
+    ID_MENU_LOGOUT = 407
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
@@ -157,9 +184,11 @@ static bool MenuOpen = false;
 static bool QuittingPrompt = false;
 static bool SendReplyPing = true;
 static bool Use12hTime = false;
-static int MessageLoadCount = 20;
-static bool AutoSendTyping = true;
+static int MessageLoadCount = 12;
+static bool AutoSendTyping = false;
 static DWORD LastTypingTick = 0;
+static bool NetBusy = false;
+static bool RefreshAfterWrite = false;
 static std::string CurrentToken;
 static std::string CurrentProxy = DefaultTlspProxy;
 static std::string LoggedInUsername;
@@ -167,16 +196,18 @@ static std::vector<Guild> Guilds;
 static std::vector<Channel> Channels;
 static std::vector<Message> Messages;
 static int SelectedChannel = -1;
+static int SelectedMessageIdx = -1;
 
 static void Layout(HWND window);
-static void LoadGuilds();
-static void LoadMessages(const std::string& paginationType,
-                         const std::string& anchorId, bool selectNewest);
+static void StartLoadGuilds();
+static void StartLoadChannels(int guildIndex);
+static void StartLoadMessages(const std::string& paginationType,
+                              const std::string& anchorId, bool selectNewest);
 static void ImportTokenFromFile();
 static void Login();
-static void SendChatMessage(bool asReply);
-static void EditMessage();
-static void DeleteMessage();
+static void StartSendChatMessage(bool asReply);
+static void StartEditMessage();
+static void StartDeleteMessage();
 static void SendTypingIndicator();
 static void ToggleReplyPing();
 static void ShowPreferences();
@@ -197,6 +228,7 @@ static void SetSoftkeyOverrides(HWND window, bool enabled);
 static void SetupSmartphoneSoftkeys(HWND window);
 static void CleanupSmartphoneSoftkeys(HWND window);
 static void CloseActiveMenu();
+static void RenderWrappedMessages(bool selectNewest);
 
 static void RecreateSystemBrushes()
 {
@@ -395,10 +427,13 @@ static void SetStatus(const std::string& value)
 {
     if (StatusText != 0)
     {
-        TString wide(Utf8ToWide(value));
-        SetWindowText(StatusText, wide.c_str());
-        InvalidateRect(StatusText, 0, TRUE);
-        UpdateWindow(StatusText);
+        try
+        {
+            TString wide(Utf8ToWide(value));
+            SetWindowText(StatusText, wide.c_str());
+            InvalidateRect(StatusText, 0, FALSE);
+        }
+        catch (const std::string&) {}
     }
 }
 
@@ -408,20 +443,11 @@ static void UpdateButtonCursorHighlight(HWND focused)
     {
         SetWindowText(ImportTokenButton,
                       focused == ImportTokenButton ? TEXT("[File]") : TEXT("File"));
-        InvalidateRect(ImportTokenButton, 0, TRUE);
     }
     if (LoginButton != 0)
     {
         SetWindowText(LoginButton,
                       focused == LoginButton ? TEXT("[Login]") : TEXT("Login"));
-        InvalidateRect(LoginButton, 0, TRUE);
-    }
-    if (!InChatView && StatusText != 0)
-    {
-        if (focused == ImportTokenButton)
-            SetStatus("Cursor: [File] (load token.txt)");
-        else if (focused == LoginButton)
-            SetStatus("Cursor: [Login] (connect via TLSP)");
     }
 }
 
@@ -440,7 +466,6 @@ static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
 
 static void OnLeftSoftkey()
 {
-    SetStatus("Exit pressed...");
     PromptQuit();
 }
 
@@ -450,14 +475,19 @@ static void OnRightSoftkey()
     HMENU menu = CreatePopupMenu();
     if (menu == 0) return;
 
+    if (InChatView)
+    {
+        AppendMenu(menu, MF_STRING, ID_MENU_REFRESH, TEXT("Refresh"));
+        AppendMenu(menu, MF_STRING, ID_MENU_NEWER, TEXT("Newer msgs"));
+        AppendMenu(menu, MF_STRING, ID_MENU_TYPING, TEXT("Send typing"));
+        AppendMenu(menu, MF_STRING, ID_MENU_PING,
+                   SendReplyPing ? TEXT("Reply ping: ON") : TEXT("Reply ping: OFF"));
+        AppendMenu(menu, MF_SEPARATOR, 0, 0);
+    }
     AppendMenu(menu, MF_STRING, ID_MENU_PREFS, TEXT("Preferences"));
     AppendMenu(menu, MF_STRING, ID_MENU_ABOUT, TEXT("About"));
     if (InChatView)
-    {
-        AppendMenu(menu, MF_SEPARATOR, 0, 0);
-        AppendMenu(menu, MF_STRING, ID_MENU_REFRESH, TEXT("Refresh"));
         AppendMenu(menu, MF_STRING, ID_MENU_LOGOUT, TEXT("Logout"));
-    }
 
     POINT pt;
     RECT anchorRect;
@@ -476,7 +506,6 @@ static void OnRightSoftkey()
     }
 
     MenuOpen = true;
-    SetStatus("Menu open...");
     TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
                    pt.x, pt.y, 0, MainWindow, 0);
     MenuOpen = false;
@@ -502,6 +531,11 @@ static bool InterceptSoftkey(WPARAM key)
 static bool IsEditControl(HWND hwnd)
 {
     return hwnd == ProxyEdit || hwnd == TokenEdit || hwnd == MessageEdit;
+}
+
+static bool IsComboControl(HWND hwnd)
+{
+    return hwnd == GuildList || hwnd == ChannelList;
 }
 
 static bool IsButtonControl(HWND hwnd)
@@ -536,67 +570,69 @@ static bool RunCommandId(int cmdId)
         return true;
     case ID_MENU_REFRESH:
         MenuOpen = false;
-        if (SelectedChannel >= 0) LoadMessages("", "", true);
-        else LoadGuilds();
+        if (SelectedChannel >= 0) StartLoadMessages("", "", true);
+        else StartLoadGuilds();
+        return true;
+    case ID_MENU_NEWER:
+        MenuOpen = false;
+        if (!Messages.empty())
+            StartLoadMessages("after", Messages.back().id, true);
+        else
+            SetStatus("No newer messages.");
+        return true;
+    case ID_MENU_TYPING:
+        MenuOpen = false;
+        SendTypingIndicator();
+        return true;
+    case ID_MENU_PING:
+        MenuOpen = false;
+        ToggleReplyPing();
         return true;
     case ID_MENU_LOGOUT:
         MenuOpen = false;
         Logout();
         return true;
     case ID_LOGIN:
-        SetStatus("Login pressed...");
         Login();
         return true;
     case ID_IMPORT_TOKEN:
-        SetStatus("File pressed...");
         ImportTokenFromFile();
         return true;
     case ID_OLDER:
-        SetStatus("Old pressed...");
         if (!Messages.empty())
-            LoadMessages("before", Messages.front().id, false);
+            StartLoadMessages("before", Messages.front().id, false);
         else
             SetStatus("No older messages.");
         return true;
     case ID_NEWER:
-        SetStatus("New pressed...");
         if (!Messages.empty())
-            LoadMessages("after", Messages.back().id, true);
+            StartLoadMessages("after", Messages.back().id, true);
         else
             SetStatus("No newer messages.");
         return true;
     case ID_REFRESH:
-        SetStatus("Ref pressed...");
-        if (SelectedChannel >= 0) LoadMessages("", "", true);
-        else LoadGuilds();
+        if (SelectedChannel >= 0) StartLoadMessages("", "", true);
+        else StartLoadGuilds();
         return true;
     case ID_TYPING:
-        SetStatus("Typ pressed...");
         SendTypingIndicator();
-        SetStatus("Typing sent.");
         return true;
     case ID_SEND:
-        SetStatus("Send pressed...");
-        SendChatMessage(false);
+        StartSendChatMessage(false);
         return true;
     case ID_REPLY:
-        SetStatus("Rpl pressed...");
-        SendChatMessage(true);
+        StartSendChatMessage(true);
         return true;
     case ID_PING:
-        SetStatus("Ping pressed...");
         ToggleReplyPing();
         return true;
     case ID_EDIT:
-        SetStatus("Edit pressed...");
-        EditMessage();
+        StartEditMessage();
         return true;
     case ID_DELETE:
-        SetStatus("Del pressed...");
-        DeleteMessage();
+        StartDeleteMessage();
         return true;
     case ID_LOGOUT:
-        SetStatus("Out pressed...");
         Logout();
         return true;
     default:
@@ -608,9 +644,7 @@ static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
                                            WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_SETFOCUS)
-    {
         UpdateButtonCursorHighlight(hwnd);
-    }
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
     {
         if (InterceptSoftkey(wParam))
@@ -639,8 +673,73 @@ static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
 static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                                          WPARAM wParam, LPARAM lParam)
 {
-    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && InterceptSoftkey(wParam))
-        return 0;
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+    {
+        if (InterceptSoftkey(wParam))
+            return 0;
+
+        if (IsComboControl(hwnd))
+        {
+            BOOL dropped = (BOOL)SendMessage(hwnd, CB_GETDROPPEDSTATE, 0, 0);
+            if (!dropped)
+            {
+                if (wParam == VK_UP)
+                {
+                    CycleFocus(TRUE);
+                    return 0;
+                }
+                if (wParam == VK_DOWN)
+                {
+                    CycleFocus(FALSE);
+                    return 0;
+                }
+                if (wParam == VK_RETURN || wParam == VK_SPACE)
+                {
+                    SendMessage(hwnd, CB_SHOWDROPDOWN, TRUE, 0);
+                    return 0;
+                }
+            }
+        }
+        else if (hwnd == MessageList)
+        {
+            if (wParam == VK_UP)
+            {
+                if (!Messages.empty())
+                {
+                    if (SelectedMessageIdx < 0)
+                        SelectedMessageIdx = (int)Messages.size() - 1;
+                    else if (SelectedMessageIdx > 0)
+                        --SelectedMessageIdx;
+                    RenderWrappedMessages(false);
+                }
+                return 0;
+            }
+            if (wParam == VK_DOWN)
+            {
+                if (!Messages.empty())
+                {
+                    if (SelectedMessageIdx < 0)
+                        SelectedMessageIdx = 0;
+                    else if ((size_t)SelectedMessageIdx + 1 < Messages.size())
+                        ++SelectedMessageIdx;
+                    else
+                    {
+                        CycleFocus(FALSE);
+                        return 0;
+                    }
+                    RenderWrappedMessages(false);
+                }
+                return 0;
+            }
+            if (wParam == VK_RETURN)
+            {
+                if (MessageEdit && IsWindowVisible(MessageEdit))
+                    SetFocus(MessageEdit);
+                return 0;
+            }
+        }
+    }
+
     if (hwnd == GuildList && OrigGuildListProc)
         return CallWindowProc(OrigGuildListProc, hwnd, msg, wParam, lParam);
     if (hwnd == ChannelList && OrigChannelListProc)
@@ -654,35 +753,34 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
                                          WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_SETFOCUS)
-    {
         UpdateButtonCursorHighlight(hwnd);
-    }
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
     {
         if (InterceptSoftkey(wParam))
             return 0;
-        if (wParam == VK_UP)
+        if (hwnd != MessageList)
         {
-            CycleFocus(TRUE);
-            return 0;
-        }
-        if (wParam == VK_DOWN)
-        {
-            CycleFocus(FALSE);
-            return 0;
+            if (wParam == VK_UP)
+            {
+                CycleFocus(TRUE);
+                return 0;
+            }
+            if (wParam == VK_DOWN)
+            {
+                CycleFocus(FALSE);
+                return 0;
+            }
         }
         if (wParam == VK_RETURN)
         {
             if (hwnd == ProxyEdit || hwnd == TokenEdit)
             {
-                SetStatus("Login pressed...");
                 Login();
                 return 0;
             }
             if (hwnd == MessageEdit)
             {
-                SetStatus("Send pressed...");
-                SendChatMessage(false);
+                StartSendChatMessage(false);
                 return 0;
             }
         }
@@ -694,6 +792,8 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
         return CallWindowProc(OrigTokenEditProc, hwnd, msg, wParam, lParam);
     if (hwnd == MessageEdit && OrigMessageEditProc)
         return CallWindowProc(OrigMessageEditProc, hwnd, msg, wParam, lParam);
+    if (hwnd == MessageList && OrigMessageListProc)
+        return CallWindowProc(OrigMessageListProc, hwnd, msg, wParam, lParam);
     return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
@@ -818,8 +918,7 @@ static void UpdateSoftkeys()
                     (LPARAM)&tbi);
 
         ShowWindow(MenuBarHwnd, SW_SHOW);
-        InvalidateRect(MenuBarHwnd, 0, TRUE);
-        UpdateWindow(MenuBarHwnd);
+        InvalidateRect(MenuBarHwnd, 0, FALSE);
     }
 }
 
@@ -836,7 +935,7 @@ static void ForceFullScreenRedraw()
 static void BuildFocusOrder(std::vector<HWND>& out)
 {
     out.clear();
-    HWND candidates[14];
+    HWND candidates[12];
     int count = 0;
 
     if (!InChatView)
@@ -850,18 +949,14 @@ static void BuildFocusOrder(std::vector<HWND>& out)
     {
         candidates[count++] = GuildList;
         candidates[count++] = ChannelList;
-        candidates[count++] = MessageList;
         candidates[count++] = MessageEdit;
-        candidates[count++] = OlderButton;
-        candidates[count++] = NewerButton;
-        candidates[count++] = RefreshButton;
-        candidates[count++] = TypingButton;
         candidates[count++] = SendButton;
         candidates[count++] = ReplyButton;
-        candidates[count++] = PingButton;
+        candidates[count++] = OlderButton;
+        candidates[count++] = RefreshButton;
         candidates[count++] = EditButton;
         candidates[count++] = DeleteButton;
-        candidates[count++] = LogoutButton;
+        candidates[count++] = MessageList;
     }
 
     int i = 0;
@@ -928,57 +1023,36 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
         }
         if (key == VK_RETURN && (focused == ProxyEdit || focused == TokenEdit))
         {
-            SetStatus("Login pressed...");
             Login();
             return true;
         }
         if (key == VK_RETURN && focused == MessageEdit)
         {
-            SetStatus("Send pressed...");
-            SendChatMessage(false);
-            return true;
-        }
-        if (key == VK_RETURN && focused == MessageList)
-        {
-            if (MessageEdit && IsWindowVisible(MessageEdit))
-                SetFocus(MessageEdit);
+            StartSendChatMessage(false);
             return true;
         }
     }
 
     if (key == VK_UP)
     {
-        if (focused == MessageList)
+        if (focused != MessageList)
         {
-            int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
-            int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-            if (count > 0 && cur != LB_ERR && cur > 0)
-            {
-                SendMessage(MessageList, LB_SETCURSEL, cur - 1, 0);
-                return true;
-            }
+            CycleFocus(TRUE);
+            return true;
         }
-        CycleFocus(TRUE);
-        return true;
     }
 
     if (key == VK_DOWN)
     {
-        if (focused == MessageList)
+        if (focused != MessageList)
         {
-            int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
-            int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-            if (count > 0 && cur != LB_ERR && cur + 1 < count)
-            {
-                SendMessage(MessageList, LB_SETCURSEL, cur + 1, 0);
-                return true;
-            }
+            CycleFocus(FALSE);
+            return true;
         }
-        CycleFocus(FALSE);
-        return true;
     }
 
-    if (!IsEditControl(focused))
+    if (!IsEditControl(focused) && !IsComboControl(focused) &&
+        focused != MessageList)
     {
         if (key == VK_RIGHT)
         {
@@ -992,9 +1066,6 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
         }
     }
 
-    char buf[32];
-    sprintf(buf, "Key 0x%X", (unsigned int)key);
-    SetStatus(buf);
     return false;
 }
 
@@ -1027,7 +1098,7 @@ static void ShowLogin()
 
     UpdateSoftkeys();
     UpdateButtonCursorHighlight(ProxyEdit);
-    SetStatus("TLSP: 127.0.0.1:80 | File / Login / Menu");
+    SetStatus("TLSP: 127.0.0.1:80");
     if (ProxyEdit) SetFocus(ProxyEdit);
 }
 
@@ -1044,24 +1115,24 @@ static void ShowChat()
 
     ShowWindow(GuildList, SW_SHOW);
     ShowWindow(ChannelList, SW_SHOW);
+    ShowWindow(StatusText, SW_SHOW);
     ShowWindow(MessageList, SW_SHOW);
     ShowWindow(MessageEdit, SW_SHOW);
-    ShowWindow(OlderButton, SW_SHOW);
-    ShowWindow(NewerButton, SW_SHOW);
-    ShowWindow(RefreshButton, SW_SHOW);
-    ShowWindow(TypingButton, SW_SHOW);
     ShowWindow(SendButton, SW_SHOW);
     ShowWindow(ReplyButton, SW_SHOW);
-    ShowWindow(PingButton, SW_SHOW);
+    ShowWindow(OlderButton, SW_SHOW);
+    ShowWindow(RefreshButton, SW_SHOW);
     ShowWindow(EditButton, SW_SHOW);
     ShowWindow(DeleteButton, SW_SHOW);
-    ShowWindow(LogoutButton, SW_SHOW);
+
+    ShowWindow(NewerButton, SW_HIDE);
+    ShowWindow(TypingButton, SW_HIDE);
+    ShowWindow(PingButton, SW_HIDE);
+    ShowWindow(LogoutButton, SW_HIDE);
 
     UpdateSoftkeys();
     if (!LoggedInUsername.empty())
-        SetStatus("Logged in as " + LoggedInUsername + "...");
-    else
-        SetStatus("Loading servers...");
+        SetStatus("Logged in: " + LoggedInUsername);
     if (GuildList) SetFocus(GuildList);
 }
 
@@ -1069,12 +1140,6 @@ static void AddComboItem(HWND combo, const std::string& value)
 {
     TString wide(Utf8ToWide(value));
     SendMessage(combo, CB_ADDSTRING, 0, (LPARAM)wide.c_str());
-}
-
-static void AddListItem(HWND list, const std::string& value)
-{
-    TString wide(Utf8ToWide(value));
-    SendMessage(list, LB_ADDSTRING, 0, (LPARAM)wide.c_str());
 }
 
 static std::string JsonString(const JsonValue& object, const char* field,
@@ -1105,189 +1170,424 @@ static std::string BuildDmChannelName(const JsonValue& item)
     return combined.empty() ? "Direct Message" : combined;
 }
 
-static void LoadChannels(int guildIndex)
+static void RenderWrappedMessages(bool selectNewest)
 {
-    try
+    if (MessageList == 0) return;
+    if (Messages.empty())
     {
-        if (guildIndex < 0 || (size_t)guildIndex >= Guilds.size()) return;
-        const Guild& guild = Guilds[guildIndex];
-        Channels.clear();
-        Messages.clear();
-        SelectedChannel = -1;
-        SendMessage(ChannelList, CB_RESETCONTENT, 0, 0);
-        SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
-        SetStatus("Loading channels...");
+        SelectedMessageIdx = -1;
+        SetWindowText(MessageList, TEXT(""));
+        return;
+    }
 
-        JsonValue list = guild.id == "@me"
-            ? DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me/channels")
-            : DiscordApi(CurrentProxy, CurrentToken).Get(
-                std::string("/guilds/") + guild.id + "/channels");
+    if (selectNewest || SelectedMessageIdx < 0 ||
+        (size_t)SelectedMessageIdx >= Messages.size())
+    {
+        SelectedMessageIdx = (int)Messages.size() - 1;
+    }
 
-        std::vector<std::pair<std::string, std::string> > categories;
-        int i = 0;
-        for (i = 0; i < list.Count(); ++i)
+    RECT rc;
+    GetClientRect(MessageList, &rc);
+    int innerWidth = (rc.right - rc.left) - 10;
+    if (innerWidth < 40) innerWidth = 40;
+
+    HDC hdc = GetDC(MessageList);
+    HFONT oldFont = 0;
+    HFONT ctlFont = (HFONT)SendMessage(MessageList, WM_GETFONT, 0, 0);
+    if (hdc != 0 && ctlFont != 0)
+        oldFont = (HFONT)SelectObject(hdc, ctlFont);
+
+    std::string combined;
+    size_t idx = 0;
+    for (idx = 0; idx < Messages.size(); ++idx)
+    {
+        const Message& m = Messages[idx];
+        std::string prefix = ((int)idx == SelectedMessageIdx) ? "> " : "  ";
+        std::string timeStr = FormatSnowflakeTime(m.id);
+        std::string header = prefix;
+        if (!timeStr.empty()) header += "[" + timeStr + "] ";
+        if (!m.replyToId.empty()) header += "[R] ";
+        header += m.author + ": ";
+
+        std::string cleanContent;
+        size_t c = 0;
+        for (c = 0; c < m.content.size(); ++c)
         {
-            const JsonValue& item = list.At(i);
-            std::string type = JsonString(item, "type", "");
-            if (type == "4")
-            {
-                std::string cid = JsonString(item, "id", "");
-                std::string cname = JsonString(item, "name", "");
-                if (!cid.empty() && !cname.empty())
-                    categories.push_back(std::make_pair(cid, cname));
-            }
+            char ch = m.content[c];
+            if (ch == '\r' || ch == '\n') cleanContent += ' ';
+            else cleanContent += ch;
         }
 
-        for (i = 0; i < list.Count(); ++i)
+        std::string fullLine = header + cleanContent;
+        std::string wrappedLine;
+        size_t pos = 0;
+        while (pos < fullLine.size())
         {
-            const JsonValue& item = list.At(i);
-            Channel channel;
-            channel.id = JsonString(item, "id", "");
-            channel.isDm = (guild.id == "@me");
-            std::string type = JsonString(item, "type", "");
-            if (type == "2" || type == "4" || type == "13" || channel.id.empty())
-                continue;
-
-            if (channel.isDm)
+            size_t len = 1;
+            if (hdc != 0)
             {
-                channel.name = BuildDmChannelName(item);
-            }
-            else
-            {
-                channel.name = JsonString(item, "name", "channel");
-                std::string parentId = JsonString(item, "parent_id", "");
-                size_t c = 0;
-                for (c = 0; c < categories.size(); ++c)
+                size_t best = 1;
+                while (pos + len <= fullLine.size())
                 {
-                    if (categories[c].first == parentId)
+                    std::string sub = fullLine.substr(pos, len);
+                    SIZE sz;
+                    if (GetTextExtentPoint32A(hdc, sub.c_str(), (int)sub.size(), &sz) &&
+                        sz.cx <= innerWidth)
                     {
-                        channel.categoryName = categories[c].second;
+                        best = len;
+                        ++len;
+                    }
+                    else
+                    {
                         break;
                     }
                 }
+                len = best;
+            }
+            else
+            {
+                len = (fullLine.size() - pos > 26) ? 26 : (fullLine.size() - pos);
+            }
+            if (!wrappedLine.empty()) wrappedLine += "\r\n  ";
+            wrappedLine += fullLine.substr(pos, len);
+            pos += len;
+        }
+
+        if (!combined.empty()) combined += "\r\n";
+        combined += wrappedLine;
+    }
+
+    if (hdc != 0)
+    {
+        if (oldFont != 0) SelectObject(hdc, oldFont);
+        ReleaseDC(MessageList, hdc);
+    }
+
+    TString wideText(Utf8ToWide(combined));
+    SetWindowText(MessageList, wideText.c_str());
+
+    int lineCount = (int)SendMessage(MessageList, EM_GETLINECOUNT, 0, 0);
+    if (lineCount > 0)
+    {
+        int targetLine = selectNewest ? (lineCount - 1) : 0;
+        SendMessage(MessageList, EM_LINESCROLL, 0, targetLine);
+    }
+}
+
+struct WorkerArgs
+{
+    AsyncOpType op;
+    std::string proxy;
+    std::string token;
+    std::string guildId;
+    std::string channelId;
+    std::string messageId;
+    std::string path;
+    std::string body;
+    bool selectNewest;
+};
+
+static DWORD WINAPI AsyncWorkerProc(LPVOID param)
+{
+    WorkerArgs* args = (WorkerArgs*)param;
+    AsyncJobResult* res = new AsyncJobResult();
+    res->op = args->op;
+    res->ok = false;
+    res->selectNewest = args->selectNewest;
+
+    try
+    {
+        DiscordApi api(args->proxy, args->token);
+        if (args->op == ASYNC_GUILDS)
+        {
+            JsonValue list = api.Get("/users/@me/guilds");
+            Guild direct;
+            direct.id = "@me";
+            direct.name = "Direct Messages";
+            res->guilds.push_back(direct);
+            for (int i = 0; i < list.Count(); ++i)
+            {
+                const JsonValue& item = list.At(i);
+                Guild g;
+                g.id = JsonString(item, "id", "");
+                g.name = JsonString(item, "name", "Server");
+                if (!g.id.empty()) res->guilds.push_back(g);
+            }
+            res->ok = true;
+        }
+        else if (args->op == ASYNC_CHANNELS)
+        {
+            JsonValue list = (args->guildId == "@me")
+                ? api.Get("/users/@me/channels")
+                : api.Get(std::string("/guilds/") + args->guildId + "/channels");
+
+            std::vector<std::pair<std::string, std::string> > categories;
+            for (int i = 0; i < list.Count(); ++i)
+            {
+                const JsonValue& item = list.At(i);
+                if (JsonString(item, "type", "") == "4")
+                {
+                    std::string cid = JsonString(item, "id", "");
+                    std::string cname = JsonString(item, "name", "");
+                    if (!cid.empty() && !cname.empty())
+                        categories.push_back(std::make_pair(cid, cname));
+                }
             }
 
-            Channels.push_back(channel);
-            std::string label;
-            if (channel.isDm)
-                label = "[DM] " + channel.name;
-            else if (!channel.categoryName.empty())
-                label = "[" + channel.categoryName + "] #" + channel.name;
-            else
-                label = "#" + channel.name;
+            for (int i = 0; i < list.Count(); ++i)
+            {
+                const JsonValue& item = list.At(i);
+                Channel ch;
+                ch.id = JsonString(item, "id", "");
+                ch.isDm = (args->guildId == "@me");
+                std::string type = JsonString(item, "type", "");
+                if (type == "2" || type == "4" || type == "13" || ch.id.empty())
+                    continue;
+                if (ch.isDm)
+                {
+                    ch.name = BuildDmChannelName(item);
+                }
+                else
+                {
+                    ch.name = JsonString(item, "name", "channel");
+                    std::string parentId = JsonString(item, "parent_id", "");
+                    for (size_t c = 0; c < categories.size(); ++c)
+                    {
+                        if (categories[c].first == parentId)
+                        {
+                            ch.categoryName = categories[c].second;
+                            break;
+                        }
+                    }
+                }
+                res->channels.push_back(ch);
+            }
+            res->ok = true;
+        }
+        else if (args->op == ASYNC_MESSAGES)
+        {
+            JsonValue list = api.Get(args->path);
+            for (int i = list.Count() - 1; i >= 0; --i)
+            {
+                const JsonValue& item = list.At(i);
+                Message msg;
+                msg.id = JsonString(item, "id", "");
+                msg.content = JsonString(item, "content", "");
+                const JsonValue& author = item.Get("author");
+                msg.author = JsonString(author, "global_name", "");
+                if (msg.author.empty())
+                    msg.author = JsonString(author, "username", "User");
+                const JsonValue& ref = item.Get("message_reference");
+                msg.replyToId = JsonString(ref, "message_id", "");
+                if (!msg.id.empty())
+                    res->messages.push_back(msg);
+            }
+            res->ok = true;
+        }
+        else if (args->op == ASYNC_SEND)
+        {
+            api.Post(std::string("/channels/") + args->channelId + "/messages",
+                     args->body);
+            res->ok = true;
+        }
+        else if (args->op == ASYNC_EDIT)
+        {
+            api.Patch(std::string("/channels/") + args->channelId + "/messages/" +
+                      args->messageId, args->body);
+            res->ok = true;
+        }
+        else if (args->op == ASYNC_DELETE)
+        {
+            api.Delete(std::string("/channels/") + args->channelId + "/messages/" +
+                       args->messageId);
+            res->ok = true;
+        }
+    }
+    catch (const std::string& err)
+    {
+        res->error = err;
+    }
+    catch (...)
+    {
+        res->error = "Network error.";
+    }
+
+    delete args;
+    if (MainWindow != 0 && IsWindow(MainWindow))
+        PostMessage(MainWindow, WM_ASYNC_DONE, 0, (LPARAM)res);
+    else
+        delete res;
+    return 0;
+}
+
+static void LaunchAsync(WorkerArgs* args, const char* statusMsg)
+{
+    if (NetBusy)
+    {
+        delete args;
+        SetStatus("Busy...");
+        return;
+    }
+    NetBusy = true;
+    SetStatus(statusMsg);
+    HANDLE hThread = CreateThread(0, 0, AsyncWorkerProc, args, 0, 0);
+    if (hThread == 0)
+    {
+        NetBusy = false;
+        delete args;
+        SetStatus("Thread failed.");
+        return;
+    }
+    CloseHandle(hThread);
+}
+
+static void HandleAsyncDone(AsyncJobResult* res)
+{
+    NetBusy = false;
+    if (res == 0) return;
+
+    if (!res->ok)
+    {
+        RefreshAfterWrite = false;
+        SetStatus(res->error.empty() ? "Error" : res->error);
+        delete res;
+        return;
+    }
+
+    if (res->op == ASYNC_GUILDS)
+    {
+        UpdatingLists = true;
+        Guilds = res->guilds;
+        SendMessage(GuildList, CB_RESETCONTENT, 0, 0);
+        for (size_t i = 0; i < Guilds.size(); ++i)
+            AddComboItem(GuildList, Guilds[i].name);
+        if (!Guilds.empty())
+            SendMessage(GuildList, CB_SETCURSEL, 0, 0);
+        UpdatingLists = false;
+        delete res;
+        if (!Guilds.empty())
+            StartLoadChannels(0);
+        else
+            SetStatus("No servers.");
+        return;
+    }
+
+    if (res->op == ASYNC_CHANNELS)
+    {
+        UpdatingLists = true;
+        Channels = res->channels;
+        Messages.clear();
+        SelectedChannel = -1;
+        SelectedMessageIdx = -1;
+        SendMessage(ChannelList, CB_RESETCONTENT, 0, 0);
+        SetWindowText(MessageList, TEXT(""));
+        for (size_t i = 0; i < Channels.size(); ++i)
+        {
+            const Channel& ch = Channels[i];
+            std::string label = ch.isDm
+                ? ("[DM] " + ch.name)
+                : (!ch.categoryName.empty()
+                    ? ("[" + ch.categoryName + "] #" + ch.name)
+                    : ("#" + ch.name));
             AddComboItem(ChannelList, label);
         }
         if (!Channels.empty())
         {
             SendMessage(ChannelList, CB_SETCURSEL, 0, 0);
             SelectedChannel = 0;
-            LoadMessages("", "", true);
         }
-        else SetStatus("No text channels.");
-    }
-    catch (const std::string& error) { SetStatus(error); }
-}
-
-static void LoadGuilds()
-{
-    try
-    {
-        SetStatus("Loading servers...");
-        UpdatingLists = true;
-        Guilds.clear();
-        SendMessage(GuildList, CB_RESETCONTENT, 0, 0);
-        Guild direct;
-        direct.id = "@me";
-        direct.name = "Direct Messages";
-        Guilds.push_back(direct);
-        AddComboItem(GuildList, direct.name);
-
-        JsonValue list = DiscordApi(CurrentProxy, CurrentToken)
-            .Get("/users/@me/guilds");
-        int i = 0;
-        for (i = 0; i < list.Count(); ++i)
-        {
-            const JsonValue& item = list.At(i);
-            Guild guild;
-            guild.id = JsonString(item, "id", "");
-            guild.name = JsonString(item, "name", "Server");
-            if (guild.id.empty()) continue;
-            Guilds.push_back(guild);
-            AddComboItem(GuildList, guild.name);
-        }
-        SendMessage(GuildList, CB_SETCURSEL, 0, 0);
         UpdatingLists = false;
-        LoadChannels(0);
+        delete res;
+        if (SelectedChannel >= 0)
+            StartLoadMessages("", "", true);
+        else
+            SetStatus("No channels.");
+        return;
     }
-    catch (const std::string& error)
+
+    if (res->op == ASYNC_MESSAGES)
     {
-        UpdatingLists = false;
-        SetStatus(error);
-    }
-}
-
-static void LoadMessages(const std::string& paginationType,
-                         const std::string& anchorId, bool selectNewest)
-{
-    try
-    {
-        if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size())
-            return;
-        SetStatus("Loading messages...");
-        Messages.clear();
-        SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
-        const Channel& channel = Channels[SelectedChannel];
-
-        int countLimit = MessageLoadCount;
-        if (countLimit < 1) countLimit = 1;
-        if (countLimit > 100) countLimit = 100;
-
-        char limitBuf[32];
-        sprintf(limitBuf, "/channels/%s/messages?limit=%d",
-                channel.id.c_str(), countLimit);
-        std::string path(limitBuf);
-        if (!paginationType.empty() && !anchorId.empty())
-            path += "&" + paginationType + "=" + anchorId;
-
-        JsonValue list = DiscordApi(CurrentProxy, CurrentToken).Get(path);
-        int i = 0;
-        for (i = list.Count() - 1; i >= 0; --i)
-        {
-            const JsonValue& item = list.At(i);
-            Message message;
-            message.id = JsonString(item, "id", "");
-            message.content = JsonString(item, "content", "");
-            const JsonValue& author = item.Get("author");
-            message.author = JsonString(author, "global_name", "");
-            if (message.author.empty())
-                message.author = JsonString(author, "username", "User");
-
-            const JsonValue& ref = item.Get("message_reference");
-            message.replyToId = JsonString(ref, "message_id", "");
-
-            if (message.id.empty()) continue;
-
-            std::string timeStr = FormatSnowflakeTime(message.id);
-            std::string line;
-            if (!timeStr.empty()) line += "[" + timeStr + "] ";
-            if (!message.replyToId.empty()) line += "[R] ";
-            line += message.author + ": " + message.content;
-            size_t j = 0;
-            for (j = 0; j < line.size(); ++j)
-                if (line[j] == '\r' || line[j] == '\n') line[j] = ' ';
-            Messages.push_back(message);
-            AddListItem(MessageList, line);
-        }
-        int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
-        if (count > 0)
-            SendMessage(MessageList, LB_SETCURSEL, selectNewest ? count - 1 : 0, 0);
+        Messages = res->messages;
+        RenderWrappedMessages(res->selectNewest);
         SetStatus("Ready");
+        delete res;
+        return;
     }
-    catch (const std::string& error) { SetStatus(error); }
+
+    if (res->op == ASYNC_SEND || res->op == ASYNC_EDIT || res->op == ASYNC_DELETE)
+    {
+        if (res->op == ASYNC_SEND)
+            SetWindowText(MessageEdit, TEXT(""));
+        bool shouldRefresh = RefreshAfterWrite;
+        RefreshAfterWrite = false;
+        delete res;
+        if (shouldRefresh && SelectedChannel >= 0)
+            StartLoadMessages("", "", true);
+        else
+            SetStatus("Done");
+        return;
+    }
+
+    delete res;
+}
+
+static void StartLoadGuilds()
+{
+    WorkerArgs* args = new WorkerArgs();
+    args->op = ASYNC_GUILDS;
+    args->proxy = CurrentProxy;
+    args->token = CurrentToken;
+    args->selectNewest = true;
+    LaunchAsync(args, "Servers...");
+}
+
+static void StartLoadChannels(int guildIndex)
+{
+    if (guildIndex < 0 || (size_t)guildIndex >= Guilds.size()) return;
+    Channels.clear();
+    Messages.clear();
+    SelectedChannel = -1;
+    SelectedMessageIdx = -1;
+    SendMessage(ChannelList, CB_RESETCONTENT, 0, 0);
+    SetWindowText(MessageList, TEXT(""));
+
+    WorkerArgs* args = new WorkerArgs();
+    args->op = ASYNC_CHANNELS;
+    args->proxy = CurrentProxy;
+    args->token = CurrentToken;
+    args->guildId = Guilds[guildIndex].id;
+    args->selectNewest = true;
+    LaunchAsync(args, "Channels...");
+}
+
+static void StartLoadMessages(const std::string& paginationType,
+                              const std::string& anchorId, bool selectNewest)
+{
+    if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size())
+        return;
+    int countLimit = MessageLoadCount;
+    if (countLimit < 1) countLimit = 1;
+    if (countLimit > 50) countLimit = 50;
+
+    char limitBuf[32];
+    sprintf(limitBuf, "/channels/%s/messages?limit=%d",
+            Channels[SelectedChannel].id.c_str(), countLimit);
+    std::string path(limitBuf);
+    if (!paginationType.empty() && !anchorId.empty())
+        path += "&" + paginationType + "=" + anchorId;
+
+    WorkerArgs* args = new WorkerArgs();
+    args->op = ASYNC_MESSAGES;
+    args->proxy = CurrentProxy;
+    args->token = CurrentToken;
+    args->path = path;
+    args->selectNewest = selectNewest;
+    LaunchAsync(args, "Msgs...");
 }
 
 static void SendTypingIndicator()
 {
+    if (!AutoSendTyping) return;
     if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size())
         return;
     DWORD now = GetTickCount();
@@ -1296,9 +1596,9 @@ static void SendTypingIndicator()
     LastTypingTick = now;
     try
     {
-        const Channel& channel = Channels[SelectedChannel];
         DiscordApi(CurrentProxy, CurrentToken).Post(
-            std::string("/channels/") + channel.id + "/typing", "{}");
+            std::string("/channels/") + Channels[SelectedChannel].id + "/typing",
+            "{}");
     }
     catch (const std::string&) {}
 }
@@ -1306,48 +1606,43 @@ static void SendTypingIndicator()
 static void ToggleReplyPing()
 {
     SendReplyPing = !SendReplyPing;
-    SetWindowText(PingButton, SendReplyPing ? TEXT("P:On") : TEXT("P:Off"));
-    SetStatus(SendReplyPing ? "Reply ping ON." : "Reply ping OFF.");
+    SetStatus(SendReplyPing ? "Reply ping ON" : "Reply ping OFF");
 }
 
 static void ShowPreferences()
 {
     int res = ShowSystemDialog(
-        TEXT("Toggle 12-hour time format?\r\n(Yes = 12h AM/PM, No = 24h)"),
-        TEXT("Preferences - Time Format"),
+        TEXT("Use 12-hour time?\r\n(Yes = 12h, No = 24h)"),
+        TEXT("Preferences"),
         MB_YESNO | MB_ICONQUESTION);
     Use12hTime = (res == IDYES);
 
     res = ShowSystemDialog(
-        TEXT("Send typing indicator when sending messages?"),
-        TEXT("Preferences - Typing"),
+        TEXT("Send typing indicator on GPRS?"),
+        TEXT("Preferences"),
         MB_YESNO | MB_ICONQUESTION);
     AutoSendTyping = (res == IDYES);
 
-    if (MessageLoadCount == 20)
-        MessageLoadCount = 40;
-    else if (MessageLoadCount == 40)
-        MessageLoadCount = 10;
-    else
-        MessageLoadCount = 20;
+    if (MessageLoadCount == 12) MessageLoadCount = 20;
+    else if (MessageLoadCount == 20) MessageLoadCount = 8;
+    else MessageLoadCount = 12;
 
-    char buf[128];
-    sprintf(buf, "Prefs: %s | Load=%d | Typ=%s",
+    char buf[96];
+    sprintf(buf, "%s | Load=%d | Typ=%s",
             Use12hTime ? "12h" : "24h",
             MessageLoadCount,
             AutoSendTyping ? "On" : "Off");
     SetStatus(buf);
     if (InChatView && SelectedChannel >= 0)
-        LoadMessages("", "", true);
+        StartLoadMessages("", "", true);
 }
 
 static void ShowAbout()
 {
     ShowSystemDialog(
-        TEXT("Discofi Native\r\nWM2003SE / Smartphone\r\nBased on gtrxac Discord client"),
+        TEXT("Discofi Native\r\nWM2003SE Smartphone\r\nGPRS / TLSP HTTP mode"),
         TEXT("About Discofi"),
         MB_OK | MB_ICONINFORMATION);
-    SetStatus("About shown.");
 }
 
 static void ImportTokenFromFile()
@@ -1359,9 +1654,9 @@ static void ImportTokenFromFile()
                                  0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
         if (file == INVALID_HANDLE_VALUE)
         {
-            SetStatus("token.txt not found next to exe.");
+            SetStatus("token.txt missing");
             ShowSystemDialog(
-                TEXT("Place your token in token.txt next to Discofi.exe."),
+                TEXT("Place token next to Discofi.exe in token.txt."),
                 TEXT("Import Token"), MB_OK | MB_ICONINFORMATION);
             return;
         }
@@ -1370,7 +1665,7 @@ static void ImportTokenFromFile()
         if (size == INVALID_FILE_SIZE || size > 4096)
         {
             CloseHandle(file);
-            throw std::string("Invalid token.txt file size.");
+            throw std::string("Invalid token.txt size.");
         }
         std::string raw(size, '\0');
         DWORD read = 0;
@@ -1385,16 +1680,11 @@ static void ImportTokenFromFile()
 
         TString wideToken(Utf8ToWide(token));
         SetWindowText(TokenEdit, wideToken.c_str());
-        SetStatus("Imported token from token.txt.");
-        ShowSystemDialog(TEXT("Token loaded from token.txt."),
-                         TEXT("Import Token"), MB_OK | MB_ICONINFORMATION);
+        SetStatus("Token loaded");
     }
     catch (const std::string& error)
     {
         SetStatus(error);
-        TString errWide(Utf8ToWide(error));
-        ShowSystemDialog(errWide.c_str(), TEXT("Discofi"),
-                         MB_OK | MB_ICONERROR);
     }
 }
 
@@ -1404,14 +1694,14 @@ static std::string FormatApiLoginError(const std::string& rawError)
         return "Unable to reach TLSP proxy or Discord API.";
     if (rawError.find("captcha") != std::string::npos ||
         rawError.find("CAPTCHA") != std::string::npos)
-        return "A CAPTCHA was received from Discord.";
+        return "CAPTCHA received from Discord.";
     return rawError;
 }
 
 static void ShowLoginError(const std::string& reason)
 {
     std::string formatted = FormatApiLoginError(reason);
-    SetStatus("Login fail: " + formatted);
+    SetStatus("Fail: " + formatted);
     TString wideMsg(Utf8ToWide(formatted));
     ShowSystemDialog(wideMsg.c_str(), TEXT("Login Failed"),
                      MB_OK | MB_ICONERROR);
@@ -1440,7 +1730,7 @@ static void Login()
 
         if (CurrentToken.empty())
         {
-            ShowLoginError("Enter a Discord token or import token.txt.");
+            ShowLoginError("Enter a token or load token.txt.");
             return;
         }
         if (!HasValidTokenPrefix(CurrentToken))
@@ -1454,14 +1744,14 @@ static void Login()
         SetWindowText(ProxyEdit, wideProxy.c_str());
         SetWindowText(TokenEdit, wideToken.c_str());
 
-        SetStatus("Connecting via TLSP proxy...");
+        SetStatus("Connecting...");
         JsonValue me = DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me");
         LoggedInUsername = FetchLoggedInUserLabel(me);
 
         Storage::SaveProxy(CurrentProxy);
         Storage::SaveToken(CurrentToken);
         ShowChat();
-        LoadGuilds();
+        StartLoadGuilds();
     }
     catch (const std::string& error)
     {
@@ -1473,86 +1763,95 @@ static void Login()
     }
     catch (...)
     {
-        ShowLoginError("Unexpected error during login.");
+        ShowLoginError("Unexpected login error.");
     }
 }
 
-static void SendChatMessage(bool asReply)
+static void StartSendChatMessage(bool asReply)
 {
     try
     {
-        if (SelectedChannel < 0) throw std::string("Select a text channel.");
+        if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size())
+            throw std::string("Select a channel first.");
         std::string content = ReadControlUtf8(MessageEdit);
         if (content.find_first_not_of(" \t\r\n") == std::string::npos) return;
 
         std::string body = "{\"content\":" + JsonValue::StringifyString(content);
         if (asReply)
         {
-            int selected = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-            if (selected == LB_ERR || (size_t)selected >= Messages.size())
+            if (SelectedMessageIdx < 0 ||
+                (size_t)SelectedMessageIdx >= Messages.size())
                 throw std::string("Select a message to reply to.");
             body += ",\"message_reference\":{\"message_id\":\"" +
-                    Messages[selected].id + "\"}";
+                    Messages[SelectedMessageIdx].id + "\"}";
             if (!SendReplyPing)
                 body += ",\"allowed_mentions\":{\"replied_user\":false}";
         }
         body += "}";
 
-        if (AutoSendTyping)
-            SendTypingIndicator();
-        const Channel& channel = Channels[SelectedChannel];
-        DiscordApi(CurrentProxy, CurrentToken).Post(
-            std::string("/channels/") + channel.id + "/messages", body);
-        SetWindowText(MessageEdit, TEXT(""));
-        LoadMessages("", "", true);
+        SendTypingIndicator();
+        RefreshAfterWrite = true;
+        WorkerArgs* args = new WorkerArgs();
+        args->op = ASYNC_SEND;
+        args->proxy = CurrentProxy;
+        args->token = CurrentToken;
+        args->channelId = Channels[SelectedChannel].id;
+        args->body = body;
+        LaunchAsync(args, "Sending...");
     }
     catch (const std::string& error) { SetStatus(error); }
 }
 
-static void EditMessage()
+static void StartEditMessage()
 {
     try
     {
-        int selected = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-        if (selected == LB_ERR || SelectedChannel < 0 ||
-            (size_t)selected >= Messages.size())
+        if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size() ||
+            SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
             throw std::string("Select a message to edit.");
         std::string content = ReadControlUtf8(MessageEdit);
-        if (content.empty()) throw std::string("Enter the replacement text first.");
+        if (content.empty()) throw std::string("Enter replacement text.");
         std::string body = "{\"content\":" + JsonValue::StringifyString(content) + "}";
-        const Channel& channel = Channels[SelectedChannel];
-        DiscordApi(CurrentProxy, CurrentToken).Patch(
-            std::string("/channels/") + channel.id + "/messages/" +
-            Messages[selected].id, body);
-        SetWindowText(MessageEdit, TEXT(""));
-        LoadMessages("", "", true);
+
+        RefreshAfterWrite = true;
+        WorkerArgs* args = new WorkerArgs();
+        args->op = ASYNC_EDIT;
+        args->proxy = CurrentProxy;
+        args->token = CurrentToken;
+        args->channelId = Channels[SelectedChannel].id;
+        args->messageId = Messages[SelectedMessageIdx].id;
+        args->body = body;
+        LaunchAsync(args, "Editing...");
     }
     catch (const std::string& error) { SetStatus(error); }
 }
 
-static void DeleteMessage()
+static void StartDeleteMessage()
 {
     try
     {
-        int selected = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-        if (selected == LB_ERR || SelectedChannel < 0 ||
-            (size_t)selected >= Messages.size())
+        if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size() ||
+            SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
             throw std::string("Select a message to delete.");
-        if (ShowSystemDialog(TEXT("Delete the selected message?"),
+        if (ShowSystemDialog(TEXT("Delete selected message?"),
                              TEXT("Discofi"), MB_YESNO | MB_ICONQUESTION) != IDYES)
             return;
-        const Channel& channel = Channels[SelectedChannel];
-        DiscordApi(CurrentProxy, CurrentToken).Delete(
-            std::string("/channels/") + channel.id + "/messages/" +
-            Messages[selected].id);
-        LoadMessages("", "", true);
+
+        RefreshAfterWrite = true;
+        WorkerArgs* args = new WorkerArgs();
+        args->op = ASYNC_DELETE;
+        args->proxy = CurrentProxy;
+        args->token = CurrentToken;
+        args->channelId = Channels[SelectedChannel].id;
+        args->messageId = Messages[SelectedMessageIdx].id;
+        LaunchAsync(args, "Deleting...");
     }
     catch (const std::string& error) { SetStatus(error); }
 }
 
 static void Logout()
 {
-    if (ShowSystemDialog(TEXT("Remove the saved token?"), TEXT("Discofi"),
+    if (ShowSystemDialog(TEXT("Clear saved token?"), TEXT("Discofi"),
                          MB_YESNO | MB_ICONQUESTION) != IDYES)
         return;
     try
@@ -1560,6 +1859,11 @@ static void Logout()
         Storage::SaveToken("");
         CurrentToken = "";
         LoggedInUsername = "";
+        Messages.clear();
+        Channels.clear();
+        Guilds.clear();
+        SelectedChannel = -1;
+        SelectedMessageIdx = -1;
         SetWindowText(TokenEdit, TEXT(""));
         ShowLogin();
     }
@@ -1570,7 +1874,7 @@ static void PromptQuit()
 {
     if (QuittingPrompt) return;
     QuittingPrompt = true;
-    int answer = ShowSystemDialog(TEXT("Quit Discofi Native?"), TEXT("Discofi"),
+    int answer = ShowSystemDialog(TEXT("Quit Discofi?"), TEXT("Discofi"),
                                   MB_YESNO | MB_ICONQUESTION);
     QuittingPrompt = false;
     if (answer == IDYES)
@@ -1588,52 +1892,61 @@ static void Layout(HWND window)
     int width = client.right - client.left;
     int height = client.bottom - client.top;
     int margin = 2;
-    int row = 20;
-    int editHeight = 19;
-    int buttonHeight = 19;
-    int bottomReserve = 2;
 
-    int btnW = (width - margin * 2 - 4) / 2;
-    MoveWindow(ProxyLabel, margin, 4, width - margin * 2, 16, TRUE);
-    MoveWindow(ProxyEdit, margin, 21, width - margin * 2, editHeight, TRUE);
-    MoveWindow(TokenLabel, margin, 44, width - margin * 2, 16, TRUE);
-    MoveWindow(TokenEdit, margin, 61, width - margin * 2, editHeight, TRUE);
-    MoveWindow(ImportTokenButton, margin, 85, btnW, 22, TRUE);
-    MoveWindow(LoginButton, margin + btnW + 4, 85,
-               width - margin - (margin + btnW + 4), 22, TRUE);
-    MoveWindow(StatusText, margin, 111, width - margin * 2, 34, TRUE);
+    if (!InChatView)
+    {
+        int btnW = (width - margin * 2 - 2) / 2;
+        MoveWindow(ProxyLabel, margin, 2, width - margin * 2, 13, TRUE);
+        MoveWindow(ProxyEdit, margin, 16, width - margin * 2, 17, TRUE);
+        MoveWindow(TokenLabel, margin, 36, width - margin * 2, 13, TRUE);
+        MoveWindow(TokenEdit, margin, 50, width - margin * 2, 17, TRUE);
+        MoveWindow(ImportTokenButton, margin, 70, btnW, 18, TRUE);
+        MoveWindow(LoginButton, margin + btnW + 2, 70,
+                   width - margin - (margin + btnW + 2), 18, TRUE);
+        MoveWindow(StatusText, margin, 91, width - margin * 2, 26, TRUE);
+        return;
+    }
 
-    MoveWindow(GuildList, margin, 2, width - margin * 2, row, TRUE);
-    MoveWindow(ChannelList, margin, 23, width - margin * 2, row, TRUE);
-    MoveWindow(StatusText, margin, 44, width - margin * 2, 14, TRUE);
+    int comboH = 16;
+    int statusH = 12;
+    int btnH = 16;
+    int editH = 16;
+    int gap = 1;
 
-    int rowsBottomReserve = editHeight + buttonHeight * 2 + bottomReserve + 4;
-    int messagesTop = 59;
-    int messageTop = height - rowsBottomReserve;
-    if (messageTop < messagesTop + 32) messageTop = messagesTop + 32;
+    int y = 1;
+    MoveWindow(GuildList, margin, y, width - margin * 2, comboH, TRUE);
+    y += comboH + gap;
+    MoveWindow(ChannelList, margin, y, width - margin * 2, comboH, TRUE);
+    y += comboH + gap;
+    MoveWindow(StatusText, margin, y, width - margin * 2, statusH, TRUE);
+    y += statusH + gap;
 
-    MoveWindow(MessageList, margin, messagesTop, width - margin * 2,
-               messageTop - messagesTop - 2, TRUE);
-    MoveWindow(MessageEdit, margin, messageTop, width - margin * 2,
-               editHeight, TRUE);
+    int bottomControlsH = editH + btnH * 2 + gap * 3 + 1;
+    int msgTop = y;
+    int msgH = height - msgTop - bottomControlsH;
+    if (msgH < 24) msgH = 24;
 
-    int row1Top = messageTop + editHeight + 2;
-    int w1 = (width - margin * 2) / 5;
-    MoveWindow(OlderButton, margin, row1Top, w1, buttonHeight, TRUE);
-    MoveWindow(NewerButton, margin + w1, row1Top, w1, buttonHeight, TRUE);
-    MoveWindow(RefreshButton, margin + w1 * 2, row1Top, w1, buttonHeight, TRUE);
-    MoveWindow(TypingButton, margin + w1 * 3, row1Top, w1, buttonHeight, TRUE);
-    MoveWindow(SendButton, margin + w1 * 4, row1Top,
-               width - margin - (margin + w1 * 4), buttonHeight, TRUE);
+    MoveWindow(MessageList, margin, msgTop, width - margin * 2, msgH, TRUE);
 
-    int row2Top = row1Top + buttonHeight + 2;
-    int w2 = (width - margin * 2) / 5;
-    MoveWindow(ReplyButton, margin, row2Top, w2, buttonHeight, TRUE);
-    MoveWindow(PingButton, margin + w2, row2Top, w2, buttonHeight, TRUE);
-    MoveWindow(EditButton, margin + w2 * 2, row2Top, w2, buttonHeight, TRUE);
-    MoveWindow(DeleteButton, margin + w2 * 3, row2Top, w2, buttonHeight, TRUE);
-    MoveWindow(LogoutButton, margin + w2 * 4, row2Top,
-               width - margin - (margin + w2 * 4), buttonHeight, TRUE);
+    int editY = msgTop + msgH + gap;
+    MoveWindow(MessageEdit, margin, editY, width - margin * 2, editH, TRUE);
+
+    int row1Y = editY + editH + gap;
+    int sendW = (width - margin * 2 - gap) * 2 / 3;
+    int rplW = (width - margin * 2 - gap) - sendW;
+    MoveWindow(SendButton, margin, row1Y, sendW, btnH, TRUE);
+    MoveWindow(ReplyButton, margin + sendW + gap, row1Y, rplW, btnH, TRUE);
+
+    int row2Y = row1Y + btnH + gap;
+    int bW = (width - margin * 2 - gap * 3) / 4;
+    MoveWindow(OlderButton, margin, row2Y, bW, btnH, TRUE);
+    MoveWindow(RefreshButton, margin + (bW + gap), row2Y, bW, btnH, TRUE);
+    MoveWindow(EditButton, margin + (bW + gap) * 2, row2Y, bW, btnH, TRUE);
+    MoveWindow(DeleteButton, margin + (bW + gap) * 3, row2Y,
+               width - margin - (margin + (bW + gap) * 3), btnH, TRUE);
+
+    if (Messages.size() > 0)
+        RenderWrappedMessages(false);
 }
 
 static void AttachButtonSubclass(HWND btn)
@@ -1647,11 +1960,11 @@ static void AttachButtonSubclass(HWND btn)
 
 static void CreateControls(HWND window)
 {
-    ProxyLabel = AddControl(TEXT("STATIC"), TEXT("TLSP proxy (127.0.0.1:80)"),
+    ProxyLabel = AddControl(TEXT("STATIC"), TEXT("TLSP (127.0.0.1:80)"),
                             SS_LEFT, ID_PROXY_LABEL, window);
     ProxyEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER | ES_AUTOHSCROLL |
                            WS_TABSTOP, ID_PROXY, window);
-    TokenLabel = AddControl(TEXT("STATIC"), TEXT("Discord token"), SS_LEFT,
+    TokenLabel = AddControl(TEXT("STATIC"), TEXT("Token"), SS_LEFT,
                             ID_TOKEN_LABEL, window);
     TokenEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER | ES_AUTOHSCROLL |
                            ES_PASSWORD | WS_TABSTOP, ID_TOKEN, window);
@@ -1665,44 +1978,41 @@ static void CreateControls(HWND window)
                           WS_VSCROLL | WS_TABSTOP, ID_GUILDS, window);
     ChannelList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
                             WS_VSCROLL | WS_TABSTOP, ID_CHANNELS, window);
-    MessageList = AddControl(TEXT("LISTBOX"), TEXT(""), LBS_NOTIFY |
-                            LBS_NOINTEGRALHEIGHT | WS_BORDER | WS_VSCROLL |
-                            WS_TABSTOP, ID_MESSAGES, window);
+    MessageList = AddControl(TEXT("EDIT"), TEXT(""),
+                           ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL |
+                           WS_VSCROLL | WS_BORDER | WS_TABSTOP,
+                           ID_MESSAGES, window);
     MessageEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER |
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
     OlderButton = AddControl(TEXT("BUTTON"), TEXT("Old"), BS_PUSHBUTTON |
                             WS_TABSTOP, ID_OLDER, window);
-    NewerButton = AddControl(TEXT("BUTTON"), TEXT("New"), BS_PUSHBUTTON |
-                            WS_TABSTOP, ID_NEWER, window);
+    NewerButton = AddControl(TEXT("BUTTON"), TEXT("New"), BS_PUSHBUTTON,
+                            ID_NEWER, window);
     RefreshButton = AddControl(TEXT("BUTTON"), TEXT("Ref"), BS_PUSHBUTTON |
                               WS_TABSTOP, ID_REFRESH, window);
-    TypingButton = AddControl(TEXT("BUTTON"), TEXT("Typ"), BS_PUSHBUTTON |
-                              WS_TABSTOP, ID_TYPING, window);
+    TypingButton = AddControl(TEXT("BUTTON"), TEXT("Typ"), BS_PUSHBUTTON,
+                              ID_TYPING, window);
     SendButton = AddControl(TEXT("BUTTON"), TEXT("Send"), BS_PUSHBUTTON |
                            WS_TABSTOP, ID_SEND, window);
     ReplyButton = AddControl(TEXT("BUTTON"), TEXT("Rpl"), BS_PUSHBUTTON |
                             WS_TABSTOP, ID_REPLY, window);
-    PingButton = AddControl(TEXT("BUTTON"), TEXT("P:On"), BS_PUSHBUTTON |
-                           WS_TABSTOP, ID_PING, window);
+    PingButton = AddControl(TEXT("BUTTON"), TEXT("P:On"), BS_PUSHBUTTON,
+                           ID_PING, window);
     EditButton = AddControl(TEXT("BUTTON"), TEXT("Edit"), BS_PUSHBUTTON |
                            WS_TABSTOP, ID_EDIT, window);
     DeleteButton = AddControl(TEXT("BUTTON"), TEXT("Del"), BS_PUSHBUTTON |
                              WS_TABSTOP, ID_DELETE, window);
-    LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON |
-                             WS_TABSTOP, ID_LOGOUT, window);
+    LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON,
+                             ID_LOGOUT, window);
 
     AttachButtonSubclass(ImportTokenButton);
     AttachButtonSubclass(LoginButton);
     AttachButtonSubclass(OlderButton);
-    AttachButtonSubclass(NewerButton);
     AttachButtonSubclass(RefreshButton);
-    AttachButtonSubclass(TypingButton);
     AttachButtonSubclass(SendButton);
     AttachButtonSubclass(ReplyButton);
-    AttachButtonSubclass(PingButton);
     AttachButtonSubclass(EditButton);
     AttachButtonSubclass(DeleteButton);
-    AttachButtonSubclass(LogoutButton);
 
     OrigProxyEditProc = (WNDPROC)SetWindowLong(ProxyEdit, GWL_WNDPROC,
                                                (LONG)EditSubclassProc);
@@ -1710,12 +2020,12 @@ static void CreateControls(HWND window)
                                                (LONG)EditSubclassProc);
     OrigMessageEditProc = (WNDPROC)SetWindowLong(MessageEdit, GWL_WNDPROC,
                                                  (LONG)EditSubclassProc);
+    OrigMessageListProc = (WNDPROC)SetWindowLong(MessageList, GWL_WNDPROC,
+                                                 (LONG)EditSubclassProc);
 
     OrigGuildListProc = (WNDPROC)SetWindowLong(GuildList, GWL_WNDPROC,
                                                (LONG)ListSubclassProc);
     OrigChannelListProc = (WNDPROC)SetWindowLong(ChannelList, GWL_WNDPROC,
-                                                 (LONG)ListSubclassProc);
-    OrigMessageListProc = (WNDPROC)SetWindowLong(MessageList, GWL_WNDPROC,
                                                  (LONG)ListSubclassProc);
 
     std::string loadedProxy = Storage::LoadProxy();
@@ -1752,6 +2062,10 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
                              MB_OK | MB_ICONERROR);
             return -1;
         }
+        return 0;
+
+    case WM_ASYNC_DONE:
+        HandleAsyncDone((AsyncJobResult*)lParam);
         return 0;
 
     case WM_SYSCOLORCHANGE:
@@ -1822,11 +2136,11 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (HIWORD(wParam) == CBN_SELCHANGE && !UpdatingLists)
         {
             if (LOWORD(wParam) == ID_GUILDS)
-                LoadChannels((int)SendMessage(GuildList, CB_GETCURSEL, 0, 0));
+                StartLoadChannels((int)SendMessage(GuildList, CB_GETCURSEL, 0, 0));
             else if (LOWORD(wParam) == ID_CHANNELS)
             {
                 SelectedChannel = (int)SendMessage(ChannelList, CB_GETCURSEL, 0, 0);
-                LoadMessages("", "", true);
+                StartLoadMessages("", "", true);
             }
             return 0;
         }
