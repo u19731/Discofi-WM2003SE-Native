@@ -1656,8 +1656,8 @@ static void ShowPreferences()
 static void ShowAbout()
 {
     std::string aboutUtf8 = std::string("Discofi Native ") + DISCOFI_APP_VERSION_A +
-                           "\r\nBuilt: " __DATE__ +
-                           "\r\nWM2003SE Smartphone\r\nGPRS / TLSP HTTP mode";
+                       "\r\nBuilt: " __DATE__ +
+                       "\r\nWM2003SE Smartphone\r\nGPRS / TLSP HTTP mode";
     try
     {
         TString wideAbout = Utf8ToWide(aboutUtf8);
