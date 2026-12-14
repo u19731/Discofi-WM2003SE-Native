@@ -189,6 +189,15 @@ jobs:
           $outDir = Join-Path $env:GITHUB_WORKSPACE "ARMV4Rel"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
+          $appVersion = if ("${{ github.ref }}" -like "refs/tags/*") {
+            "${{ github.ref_name }}"
+          } elseif (-not [string]::IsNullOrWhiteSpace("${{ inputs.release_tag }}")) {
+            "${{ inputs.release_tag }}"
+          } else {
+            "BETA"
+          }
+          Write-Host "Building Discofi version: $appVersion"
+
           $sources = @(
             "native/main.cpp",
             "native/DiscordApi.cpp",
@@ -202,10 +211,14 @@ jobs:
             }
             $name = [IO.Path]::GetFileNameWithoutExtension($source)
             $object = Join-Path $outDir "$name.obj"
+            $extraDefines = @()
+            if ($source -eq "native/main.cpp") {
+              $extraDefines += "/DDISCOFI_APP_VERSION_A=\`"$appVersion\`""
+            }
             & $env:EVC_COMPILER /nologo /W3 /GX `
               /D_WIN32_WCE=0x420 /DSMARTPHONE2003 `
               /DARM /D_ARM_ /DARMV4 /DUNDER_CE=0x420 `
-              /DUNICODE /D_UNICODE /DNDEBUG /O2 /c `
+              /DUNICODE /D_UNICODE /DNDEBUG /O2 @extraDefines /c `
               "/Fo$object" $source
             if ($LASTEXITCODE -ne 0) {
               throw "ARMV4 compilation failed for $source (exit code $LASTEXITCODE)."
@@ -247,4 +260,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ inputs.release_tag }}" ARMV4Rel/Discofi.exe --target "${{ github.sha }}" --title "${{ inputs.release_tag }}" --generate-notes
+        run: gh release create "${{ github.ref_name }}" ARMV4Rel/Discofi.exe --target "${{ github.sha }}" --title "${{ inputs.release_tag }}" --generate-notes
