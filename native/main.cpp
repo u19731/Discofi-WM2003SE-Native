@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <aygshell.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <tchar.h>
 #include <stdio.h>
 #include <string>
@@ -84,12 +85,21 @@ struct Channel
     std::string lockReason;
 };
 
+struct AttachmentInfo
+{
+    std::string filename;
+    std::string url;
+    std::string sizeStr;
+};
+
 struct Message
 {
     std::string id;
     std::string author;
     std::string content;
     std::string replyToId;
+    std::string replyAuthor;
+    std::vector<AttachmentInfo> attachments;
 };
 
 enum AsyncOpType
@@ -112,6 +122,7 @@ struct AsyncJobResult
     std::vector<Channel> channels;
     std::vector<Message> messages;
     bool selectNewest;
+    std::string focusMessageId;
 };
 
 struct WorkerArgs
@@ -125,6 +136,7 @@ struct WorkerArgs
     std::string path;
     std::string body;
     bool selectNewest;
+    std::string focusMessageId;
 };
 
 enum ControlId
@@ -160,7 +172,9 @@ enum ControlId
     ID_MENU_NEWER = 404,
     ID_MENU_TYPING = 405,
     ID_MENU_PING = 406,
-    ID_MENU_LOGOUT = 407
+    ID_MENU_LOGOUT = 407,
+    ID_MENU_JUMP_REPLY = 408,
+    ID_MENU_ATTACHMENTS = 409
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
@@ -227,12 +241,15 @@ static void Layout(HWND window);
 static void StartLoadGuilds();
 static void StartLoadChannels(int guildIndex);
 static void StartLoadMessages(const std::string& paginationType,
-                              const std::string& anchorId, bool selectNewest);
+                              const std::string& anchorId, bool selectNewest,
+                              const std::string& focusMessageId = "");
 static void ImportTokenFromFile();
 static void Login();
 static void StartSendChatMessage(bool asReply);
 static void StartEditMessage();
 static void StartDeleteMessage();
+static void JumpToSelectedReply();
+static void ShowSelectedMessageAttachments();
 static void SendTypingIndicator();
 static void ToggleReplyPing();
 static void ShowPreferences();
@@ -253,7 +270,8 @@ static void SetSoftkeyOverrides(HWND window, bool enabled);
 static void SetupSmartphoneSoftkeys(HWND window);
 static void CleanupSmartphoneSoftkeys(HWND window);
 static void CloseActiveMenu();
-static void PopulateMessageList(bool selectNewest);
+static void PopulateMessageList(bool selectNewest,
+                                const std::string& focusMessageId = "");
 static void UpdateSendControlsForSelectedChannel();
 
 static void RecreateSystemBrushes()
@@ -518,6 +536,14 @@ static bool IsReadOnlyChannelName(const std::string& name)
     return false;
 }
 
+static std::string JsonString(const JsonValue& object, const char* field,
+                              const std::string& fallback)
+{
+    const JsonValue& value = object.Get(field);
+    return value.GetType() == JsonValue::String ||
+           value.GetType() == JsonValue::Number ? value.AsString() : fallback;
+}
+
 static void EvaluateChannelSendPermission(const JsonValue& item,
                                          const std::string& guildId,
                                          Channel& outChannel)
@@ -531,13 +557,7 @@ static void EvaluateChannelSendPermission(const JsonValue& item,
         outChannel.lockReason = "Read-only / rules channel name.";
     }
 
-    std::string permsStr;
-    const JsonValue& permsVal = item.Get("permissions");
-    if (permsVal.GetType() == JsonValue::String ||
-        permsVal.GetType() == JsonValue::Number)
-    {
-        permsStr = permsVal.AsString();
-    }
+    std::string permsStr = JsonString(item, "permissions", "");
     if (!permsStr.empty())
     {
         unsigned __int64 perms = ParseUint64Dec(permsStr);
@@ -556,14 +576,10 @@ static void EvaluateChannelSendPermission(const JsonValue& item,
         for (i = 0; i < overwrites.Count(); ++i)
         {
             const JsonValue& ow = overwrites.At(i);
-            std::string owId = ow.Get("id").GetType() == JsonValue::String ||
-                               ow.Get("id").GetType() == JsonValue::Number
-                ? ow.Get("id").AsString() : "";
+            std::string owId = JsonString(ow, "id", "");
             if (!guildId.empty() && owId == guildId)
             {
-                std::string denyStr = ow.Get("deny").GetType() == JsonValue::String ||
-                                      ow.Get("deny").GetType() == JsonValue::Number
-                    ? ow.Get("deny").AsString() : "";
+                std::string denyStr = JsonString(ow, "deny", "");
                 unsigned __int64 denyBits = ParseUint64Dec(denyStr);
                 if ((denyBits & PERM_SEND_MESSAGES) != 0)
                 {
@@ -622,6 +638,17 @@ static void OnRightSoftkey()
 
     if (InChatView)
     {
+        bool hasReply = (SelectedMessageIdx >= 0 &&
+                         (size_t)SelectedMessageIdx < Messages.size() &&
+                         !Messages[SelectedMessageIdx].replyToId.empty());
+        bool hasAttachments = (SelectedMessageIdx >= 0 &&
+                               (size_t)SelectedMessageIdx < Messages.size() &&
+                               !Messages[SelectedMessageIdx].attachments.empty());
+
+        if (hasReply)
+            AppendMenu(menu, MF_STRING, ID_MENU_JUMP_REPLY, TEXT("Jump to reply"));
+        if (hasAttachments)
+            AppendMenu(menu, MF_STRING, ID_MENU_ATTACHMENTS, TEXT("Attachments"));
         AppendMenu(menu, MF_STRING, ID_MENU_REFRESH, TEXT("Refresh"));
         AppendMenu(menu, MF_STRING, ID_MENU_NEWER, TEXT("Newer msgs"));
         AppendMenu(menu, MF_STRING, ID_MENU_TYPING, TEXT("Send typing"));
@@ -704,6 +731,14 @@ static bool RunCommandId(int cmdId)
     case ID_SOFT_RIGHT:
     case ID_HK_RIGHT_F2:
         OnRightSoftkey();
+        return true;
+    case ID_MENU_JUMP_REPLY:
+        MenuOpen = false;
+        JumpToSelectedReply();
+        return true;
+    case ID_MENU_ATTACHMENTS:
+        MenuOpen = false;
+        ShowSelectedMessageAttachments();
         return true;
     case ID_MENU_PREFS:
         MenuOpen = false;
@@ -886,6 +921,13 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
             }
             if (wParam == VK_RETURN)
             {
+                if (SelectedMessageIdx >= 0 &&
+                    (size_t)SelectedMessageIdx < Messages.size() &&
+                    !Messages[SelectedMessageIdx].attachments.empty())
+                {
+                    ShowSelectedMessageAttachments();
+                    return 0;
+                }
                 if (MessageEdit && IsWindowVisible(MessageEdit))
                     SetFocus(MessageEdit);
                 return 0;
@@ -1291,14 +1333,6 @@ static void AddComboItem(HWND combo, const std::string& value)
     SendMessage(combo, CB_ADDSTRING, 0, (LPARAM)wide.c_str());
 }
 
-static std::string JsonString(const JsonValue& object, const char* field,
-                              const std::string& fallback)
-{
-    const JsonValue& value = object.Get(field);
-    return value.GetType() == JsonValue::String ||
-           value.GetType() == JsonValue::Number ? value.AsString() : fallback;
-}
-
 static std::string BuildDmChannelName(const JsonValue& item)
 {
     std::string explicitName = JsonString(item, "name", "");
@@ -1319,7 +1353,96 @@ static std::string BuildDmChannelName(const JsonValue& item)
     return combined.empty() ? "Direct Message" : combined;
 }
 
-static void PopulateMessageList(bool selectNewest)
+static void SelectMessageById(const std::string& targetId)
+{
+    if (targetId.empty() || MessageList == 0) return;
+    size_t i = 0;
+    for (i = 0; i < Messages.size(); ++i)
+    {
+        if (Messages[i].id == targetId)
+        {
+            SelectedMessageIdx = (int)i;
+            SendMessage(MessageList, LB_SETCURSEL, (WPARAM)i, 0);
+            int topIdx = (int)i - 1;
+            if (topIdx < 0) topIdx = 0;
+            SendMessage(MessageList, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
+            SetStatus("Jumped to reply");
+            return;
+        }
+    }
+}
+
+static void JumpToSelectedReply()
+{
+    if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
+    {
+        SetStatus("No message selected.");
+        return;
+    }
+    const Message& m = Messages[SelectedMessageIdx];
+    if (m.replyToId.empty())
+    {
+        SetStatus("Not a reply.");
+        return;
+    }
+
+    size_t i = 0;
+    for (i = 0; i < Messages.size(); ++i)
+    {
+        if (Messages[i].id == m.replyToId)
+        {
+            SelectMessageById(m.replyToId);
+            return;
+        }
+    }
+
+    StartLoadMessages("around", m.replyToId, false, m.replyToId);
+}
+
+static void ShowSelectedMessageAttachments()
+{
+    if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
+    {
+        SetStatus("No message selected.");
+        return;
+    }
+    const Message& m = Messages[SelectedMessageIdx];
+    if (m.attachments.empty())
+    {
+        SetStatus("No attachments.");
+        return;
+    }
+
+    std::string summary;
+    size_t i = 0;
+    for (i = 0; i < m.attachments.size(); ++i)
+    {
+        const AttachmentInfo& att = m.attachments[i];
+        char idxBuf[16];
+        sprintf(idxBuf, "%u. ", (unsigned int)(i + 1));
+        summary += idxBuf;
+        summary += att.filename.empty() ? "file" : att.filename;
+        if (!att.sizeStr.empty())
+            summary += " (" + att.sizeStr + " B)";
+        if (!att.url.empty())
+            summary += "\r\n" + att.url;
+        summary += "\r\n\r\n";
+    }
+
+    try
+    {
+        TString wideSummary = Utf8ToWide(summary);
+        ShowSystemDialog(wideSummary.c_str(), TEXT("Attachments"),
+                         MB_OK | MB_ICONINFORMATION);
+    }
+    catch (const std::string&)
+    {
+        SetStatus("Attachment display error.");
+    }
+}
+
+static void PopulateMessageList(bool selectNewest,
+                                const std::string& focusMessageId)
 {
     if (MessageList == 0) return;
     SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
@@ -1343,7 +1466,18 @@ static void PopulateMessageList(bool selectNewest)
         std::string timeStr = FormatSnowflakeTime(m.id);
         std::string line;
         if (!timeStr.empty()) line += "[" + timeStr + "] ";
-        if (!m.replyToId.empty()) line += "[R] ";
+        if (!m.replyToId.empty())
+        {
+            line += m.replyAuthor.empty()
+                ? "[Rep] "
+                : ("[Rep:" + m.replyAuthor + "] ");
+        }
+        if (!m.attachments.empty())
+        {
+            char attBuf[24];
+            sprintf(attBuf, "[Att:%u] ", (unsigned int)m.attachments.size());
+            line += attBuf;
+        }
         line += m.author + ": ";
 
         size_t c = 0;
@@ -1363,6 +1497,12 @@ static void PopulateMessageList(bool selectNewest)
         {
             SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)TEXT(""));
         }
+    }
+
+    if (!focusMessageId.empty())
+    {
+        SelectMessageById(focusMessageId);
+        return;
     }
 
     int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
@@ -1388,6 +1528,7 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
     res->op = args->op;
     res->ok = false;
     res->selectNewest = args->selectNewest;
+    res->focusMessageId = args->focusMessageId;
 
     try
     {
@@ -1476,8 +1617,33 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                 msg.author = JsonString(author, "global_name", "");
                 if (msg.author.empty())
                     msg.author = JsonString(author, "username", "User");
+
                 const JsonValue& ref = item.Get("message_reference");
                 msg.replyToId = JsonString(ref, "message_id", "");
+                const JsonValue& refMsg = item.Get("referenced_message");
+                if (refMsg.GetType() == JsonValue::Object)
+                {
+                    const JsonValue& refAuthor = refMsg.Get("author");
+                    msg.replyAuthor = JsonString(refAuthor, "global_name", "");
+                    if (msg.replyAuthor.empty())
+                        msg.replyAuthor = JsonString(refAuthor, "username", "");
+                }
+
+                const JsonValue& atts = item.Get("attachments");
+                if (atts.GetType() == JsonValue::Array)
+                {
+                    int a = 0;
+                    for (a = 0; a < atts.Count(); ++a)
+                    {
+                        const JsonValue& attObj = atts.At(a);
+                        AttachmentInfo info;
+                        info.filename = JsonString(attObj, "filename", "attachment");
+                        info.url = JsonString(attObj, "url", "");
+                        info.sizeStr = JsonString(attObj, "size", "");
+                        msg.attachments.push_back(info);
+                    }
+                }
+
                 if (!msg.id.empty())
                     res->messages.push_back(msg);
             }
@@ -1611,13 +1777,13 @@ static void HandleAsyncDone(AsyncJobResult* res)
     if (res->op == ASYNC_MESSAGES)
     {
         Messages = res->messages;
-        PopulateMessageList(res->selectNewest);
+        PopulateMessageList(res->selectNewest, res->focusMessageId);
         if (SelectedChannel >= 0 && (size_t)SelectedChannel < Channels.size() &&
             !Channels[SelectedChannel].canSend)
         {
             SetStatus("Read-only channel (send blocked)");
         }
-        else
+        else if (res->focusMessageId.empty())
         {
             SetStatus("Ready");
         }
@@ -1673,7 +1839,8 @@ static void StartLoadChannels(int guildIndex)
 }
 
 static void StartLoadMessages(const std::string& paginationType,
-                              const std::string& anchorId, bool selectNewest)
+                              const std::string& anchorId, bool selectNewest,
+                              const std::string& focusMessageId)
 {
     if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size())
         return;
@@ -1694,6 +1861,7 @@ static void StartLoadMessages(const std::string& paginationType,
     args->token = CurrentToken;
     args->path = path;
     args->selectNewest = selectNewest;
+    args->focusMessageId = focusMessageId;
     LaunchAsync(args, "Msgs...");
 }
 
