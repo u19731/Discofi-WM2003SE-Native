@@ -189,14 +189,18 @@ jobs:
           $outDir = Join-Path $env:GITHUB_WORKSPACE "ARMV4Rel"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          $appVersion = if ("${{ github.ref }}" -like "refs/tags/*") {
+          $rawVersion = if ("${{ github.ref }}" -like "refs/tags/*") {
             "${{ github.ref_name }}"
           } elseif (-not [string]::IsNullOrWhiteSpace("${{ inputs.release_tag }}")) {
             "${{ inputs.release_tag }}"
           } else {
             "BETA"
           }
-          Write-Host "Building Discofi version: $appVersion"
+          $safeVersion = ($rawVersion -replace '[^A-Za-z0-9._-]', '_')
+          if ([string]::IsNullOrWhiteSpace($safeVersion)) {
+            $safeVersion = "BETA"
+          }
+          Write-Host "Building Discofi version token: $safeVersion"
 
           $sources = @(
             "native/main.cpp",
@@ -213,7 +217,7 @@ jobs:
             $object = Join-Path $outDir "$name.obj"
             $extraDefines = @()
             if ($source -eq "native/main.cpp") {
-              $extraDefines += "/DDISCOFI_APP_VERSION_A=\`"$appVersion\`""
+              $extraDefines += "/DDISCOFI_VERSION_TOKEN=$safeVersion"
             }
             & $env:EVC_COMPILER /nologo /W3 /GX `
               /D_WIN32_WCE=0x420 /DSMARTPHONE2003 `
@@ -260,4 +264,4 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" ARMV4Rel/Discofi.exe --target "${{ github.sha }}" --title "${{ inputs.release_tag }}" --generate-notes
+        run: gh release create "${{ inputs.release_tag }}" ARMV4Rel/Discofi.exe --target "${{ github.sha }}" --title "${{ inputs.release_tag }}" --generate-notes
