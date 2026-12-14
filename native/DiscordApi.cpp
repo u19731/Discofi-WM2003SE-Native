@@ -142,9 +142,43 @@ static std::string ExtractUrlHost(const std::string& fullUrl,
     return auth.empty() ? fallbackHost : auth;
 }
 
-static std::string ExecuteRawHttpRequest(const std::string& proxyUrl,
-                                         const std::string& rawRequest,
-                                         size_t maxBytes)
+static std::string NormalizeProxyTargetUrl(const std::string& url,
+                                           bool forceHttpScheme)
+{
+    if (!forceHttpScheme) return url;
+    if (url.compare(0, 8, "https://") == 0)
+        return "http://" + url.substr(8);
+    return url;
+}
+
+static std::string ExtractHeaderLocation(const std::string& headers)
+{
+    size_t pos = 0;
+    while (pos < headers.size())
+    {
+        size_t lineEnd = headers.find("\r\n", pos);
+        std::string line = (lineEnd == std::string::npos)
+            ? headers.substr(pos)
+            : headers.substr(pos, lineEnd - pos);
+
+        if (line.size() >= 9 && Lower(line.substr(0, 9)) == "location:")
+        {
+            std::string val = line.substr(9);
+            size_t s = 0;
+            while (s < val.size() && (val[s] == ' ' || val[s] == '\t')) ++s;
+            return val.substr(s);
+        }
+
+        if (lineEnd == std::string::npos) break;
+        pos = lineEnd + 2;
+    }
+    return "";
+}
+
+static std::string ExecuteHttpSingle(const std::string& proxyUrl,
+                                    const std::string& rawRequest,
+                                    size_t maxBytes,
+                                    std::string* outHeaders)
 {
     std::string host;
     int port = 80;
@@ -254,33 +288,16 @@ static std::string ExecuteRawHttpRequest(const std::string& proxyUrl,
     if (failed) throw failMessage;
 
     int headerEnd = FindHeaderEnd(response);
-    if (headerEnd < 0) throw std::string("The proxy returned an invalid HTTP response.");
+    if (headerEnd < 0)
+        throw std::string("The proxy returned an invalid HTTP response.");
     std::string headers = response.substr(0, headerEnd);
     std::string responseBody = response.substr(headerEnd + 4);
     std::string lowerHeaders = Lower(headers);
     if (lowerHeaders.find("transfer-encoding: chunked") != std::string::npos)
         responseBody = DecodeChunked(responseBody);
 
-    size_t lineEnd = headers.find("\r\n");
-    std::string statusLine = headers.substr(0, lineEnd);
-    size_t firstSpace = statusLine.find(' ');
-    if (firstSpace == std::string::npos)
-        throw std::string("The proxy returned an invalid HTTP status line.");
-    int status = atoi(statusLine.c_str() + firstSpace + 1);
-    if (status < 200 || status >= 300)
-    {
-        try
-        {
-            JsonValue error = JsonValue::Parse(responseBody);
-            const std::string& message = error.Get("message").AsString();
-            if (!message.empty()) throw std::string("Discord: ") + message;
-        }
-        catch (const std::string& error)
-        {
-            if (error.compare(0, 9, "Discord: ") == 0) throw;
-        }
-        throw std::string("HTTP error ") + statusLine + ".";
-    }
+    if (outHeaders != 0)
+        *outHeaders = headers;
 
     return responseBody;
 }
@@ -325,20 +342,60 @@ JsonValue DiscordApi::GetUrl(const std::string& fullUrl)
 
 std::string DiscordApi::GetUrlRaw(const std::string& fullUrl)
 {
-    if (fullUrl.find('\r') != std::string::npos ||
-        fullUrl.find('\n') != std::string::npos)
-        throw std::string("Invalid target URL.");
+    std::string currentUrl = fullUrl;
+    int hops = 0;
 
-    std::string targetHost = ExtractUrlHost(fullUrl, "api.github.com");
-    std::string request = "GET " + fullUrl + " HTTP/1.1\r\n";
-    request += "Host: " + targetHost + "\r\n";
-    request += "Accept: application/octet-stream, application/json, */*\r\n";
-    request += std::string("User-Agent: ") + kBrowserUserAgent + "\r\n";
-    request += "Connection: close\r\n";
-    if (!token_.empty()) request += "Authorization: " + token_ + "\r\n";
-    request += "\r\n";
+    for (hops = 0; hops < 5; ++hops)
+    {
+        if (currentUrl.find('\r') != std::string::npos ||
+            currentUrl.find('\n') != std::string::npos)
+            throw std::string("Invalid target URL.");
 
-    return ExecuteRawHttpRequest(proxy_, request, 8 * 1024 * 1024);
+        std::string targetHost = ExtractUrlHost(currentUrl, "api.github.com");
+        std::string lowHost = Lower(targetHost);
+        bool isDiscord = (lowHost == "discord.com" ||
+                          lowHost.find(".discord.com") != std::string::npos);
+        std::string wireUrl = NormalizeProxyTargetUrl(currentUrl, true);
+
+        std::string request = "GET " + wireUrl + " HTTP/1.1\r\n";
+        request += "Host: " + targetHost + "\r\n";
+        request += "Accept: application/octet-stream, application/json, */*\r\n";
+        request += std::string("User-Agent: ") + kBrowserUserAgent + "\r\n";
+        request += "Connection: close\r\n";
+        if (isDiscord && !token_.empty())
+            request += "Authorization: " + token_ + "\r\n";
+        request += "\r\n";
+
+        std::string headers;
+        std::string responseBody = ExecuteHttpSingle(
+            proxy_, request, 8 * 1024 * 1024, &headers);
+
+        size_t lineEnd = headers.find("\r\n");
+        std::string statusLine = headers.substr(0, lineEnd);
+        size_t firstSpace = statusLine.find(' ');
+        if (firstSpace == std::string::npos)
+            throw std::string("The proxy returned an invalid HTTP status line.");
+        int status = atoi(statusLine.c_str() + firstSpace + 1);
+
+        if (status == 301 || status == 302 || status == 303 ||
+            status == 307 || status == 308)
+        {
+            std::string loc = ExtractHeaderLocation(headers);
+            if (loc.empty())
+                throw std::string("Redirect with no Location header.");
+            if (loc[0] == '/')
+                loc = "http://" + targetHost + loc;
+            currentUrl = loc;
+            continue;
+        }
+
+        if (status < 200 || status >= 300)
+            throw std::string("HTTP error ") + statusLine + ".";
+
+        return responseBody;
+    }
+
+    throw std::string("Too many redirects while downloading update.");
 }
 
 JsonValue DiscordApi::Request(const char* method, const std::string& requestedPath,
@@ -369,7 +426,30 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
     request += "\r\n";
     request += body;
 
-    std::string responseBody = ExecuteRawHttpRequest(proxy_, request, 1024 * 1024);
+    std::string headers;
+    std::string responseBody = ExecuteHttpSingle(
+        proxy_, request, 1024 * 1024, &headers);
+
+    size_t lineEnd = headers.find("\r\n");
+    std::string statusLine = headers.substr(0, lineEnd);
+    size_t firstSpace = statusLine.find(' ');
+    if (firstSpace == std::string::npos)
+        throw std::string("The proxy returned an invalid HTTP status line.");
+    int status = atoi(statusLine.c_str() + firstSpace + 1);
+    if (status < 200 || status >= 300)
+    {
+        try
+        {
+            JsonValue error = JsonValue::Parse(responseBody);
+            const std::string& message = error.Get("message").AsString();
+            if (!message.empty()) throw std::string("Discord: ") + message;
+        }
+        catch (const std::string& error)
+        {
+            if (error.compare(0, 9, "Discord: ") == 0) throw;
+        }
+        throw std::string("Discord returned HTTP error ") + statusLine + ".";
+    }
     if (responseBody.empty()) return JsonValue();
     return JsonValue::Parse(responseBody);
 }
