@@ -110,7 +110,8 @@ enum AsyncOpType
     ASYNC_MESSAGES,
     ASYNC_SEND,
     ASYNC_EDIT,
-    ASYNC_DELETE
+    ASYNC_DELETE,
+    ASYNC_CHECK_UPDATE
 };
 
 struct AsyncJobResult
@@ -123,6 +124,8 @@ struct AsyncJobResult
     std::vector<Message> messages;
     bool selectNewest;
     std::string focusMessageId;
+    std::string latestTag;
+    std::string releaseUrl;
 };
 
 struct WorkerArgs
@@ -174,7 +177,8 @@ enum ControlId
     ID_MENU_PING = 406,
     ID_MENU_LOGOUT = 407,
     ID_MENU_JUMP_REPLY = 408,
-    ID_MENU_ATTACHMENTS = 409
+    ID_MENU_ATTACHMENTS = 409,
+    ID_MENU_CHECK_UPDATE = 410
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
@@ -243,6 +247,7 @@ static void StartLoadChannels(int guildIndex);
 static void StartLoadMessages(const std::string& paginationType,
                               const std::string& anchorId, bool selectNewest,
                               const std::string& focusMessageId = "");
+static void StartCheckGitHubUpdates();
 static void ImportTokenFromFile();
 static void Login();
 static void StartSendChatMessage(bool asReply);
@@ -622,7 +627,7 @@ static void UpdateSendControlsForSelectedChannel()
     if (SendButton != 0)
         SetWindowText(SendButton, allowed ? TEXT("Send") : TEXT("Locked"));
     if (ReplyButton != 0)
-        SetWindowText(ReplyButton, allowed ? TEXT("Rpl") : TEXT("Locked"));
+        SetWindowText(ReplyButton, allowed ? TEXT("Reply") : TEXT("Locked"));
 }
 
 static void OnLeftSoftkey()
@@ -656,6 +661,7 @@ static void OnRightSoftkey()
                    SendReplyPing ? TEXT("Reply ping: ON") : TEXT("Reply ping: OFF"));
         AppendMenu(menu, MF_SEPARATOR, 0, 0);
     }
+    AppendMenu(menu, MF_STRING, ID_MENU_CHECK_UPDATE, TEXT("Check updates"));
     AppendMenu(menu, MF_STRING, ID_MENU_PREFS, TEXT("Preferences"));
     AppendMenu(menu, MF_STRING, ID_MENU_ABOUT, TEXT("About"));
     if (InChatView)
@@ -739,6 +745,10 @@ static bool RunCommandId(int cmdId)
     case ID_MENU_ATTACHMENTS:
         MenuOpen = false;
         ShowSelectedMessageAttachments();
+        return true;
+    case ID_MENU_CHECK_UPDATE:
+        MenuOpen = false;
+        StartCheckGitHubUpdates();
         return true;
     case ID_MENU_PREFS:
         MenuOpen = false;
@@ -1532,140 +1542,154 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
 
     try
     {
-        DiscordApi api(args->proxy, args->token);
-        if (args->op == ASYNC_GUILDS)
+        if (args->op == ASYNC_CHECK_UPDATE)
         {
-            JsonValue list = api.Get("/users/@me/guilds");
-            Guild direct;
-            direct.id = "@me";
-            direct.name = "Direct Messages";
-            res->guilds.push_back(direct);
-            int i = 0;
-            for (i = 0; i < list.Count(); ++i)
-            {
-                const JsonValue& item = list.At(i);
-                Guild g;
-                g.id = JsonString(item, "id", "");
-                g.name = JsonString(item, "name", "Server");
-                if (!g.id.empty()) res->guilds.push_back(g);
-            }
+            DiscordApi ghApi("https://api.github.com", "");
+            JsonValue rel = ghApi.Get("/repos/gtrxac/Discofi/releases/latest");
+            res->latestTag = JsonString(rel, "tag_name", "");
+            res->releaseUrl = JsonString(rel, "html_url",
+                "https://github.com/gtrxac/Discofi/releases");
+            if (res->latestTag.empty())
+                throw std::string("No release tag found.");
             res->ok = true;
         }
-        else if (args->op == ASYNC_CHANNELS)
+        else
         {
-            JsonValue list = (args->guildId == "@me")
-                ? api.Get("/users/@me/channels")
-                : api.Get(std::string("/guilds/") + args->guildId + "/channels");
-
-            std::vector<std::pair<std::string, std::string> > categories;
-            int i = 0;
-            for (i = 0; i < list.Count(); ++i)
+            DiscordApi api(args->proxy, args->token);
+            if (args->op == ASYNC_GUILDS)
             {
-                const JsonValue& item = list.At(i);
-                if (JsonString(item, "type", "") == "4")
+                JsonValue list = api.Get("/users/@me/guilds");
+                Guild direct;
+                direct.id = "@me";
+                direct.name = "Direct Messages";
+                res->guilds.push_back(direct);
+                int i = 0;
+                for (i = 0; i < list.Count(); ++i)
                 {
-                    std::string cid = JsonString(item, "id", "");
-                    std::string cname = JsonString(item, "name", "");
-                    if (!cid.empty() && !cname.empty())
-                        categories.push_back(std::make_pair(cid, cname));
+                    const JsonValue& item = list.At(i);
+                    Guild g;
+                    g.id = JsonString(item, "id", "");
+                    g.name = JsonString(item, "name", "Server");
+                    if (!g.id.empty()) res->guilds.push_back(g);
                 }
+                res->ok = true;
             }
-
-            for (i = 0; i < list.Count(); ++i)
+            else if (args->op == ASYNC_CHANNELS)
             {
-                const JsonValue& item = list.At(i);
-                Channel ch;
-                ch.id = JsonString(item, "id", "");
-                ch.isDm = (args->guildId == "@me");
-                std::string type = JsonString(item, "type", "");
-                if (type == "2" || type == "4" || type == "13" || ch.id.empty())
-                    continue;
-                if (ch.isDm)
+                JsonValue list = (args->guildId == "@me")
+                    ? api.Get("/users/@me/channels")
+                    : api.Get(std::string("/guilds/") + args->guildId + "/channels");
+
+                std::vector<std::pair<std::string, std::string> > categories;
+                int i = 0;
+                for (i = 0; i < list.Count(); ++i)
                 {
-                    ch.name = BuildDmChannelName(item);
-                }
-                else
-                {
-                    ch.name = JsonString(item, "name", "channel");
-                    std::string parentId = JsonString(item, "parent_id", "");
-                    size_t c = 0;
-                    for (c = 0; c < categories.size(); ++c)
+                    const JsonValue& item = list.At(i);
+                    if (JsonString(item, "type", "") == "4")
                     {
-                        if (categories[c].first == parentId)
+                        std::string cid = JsonString(item, "id", "");
+                        std::string cname = JsonString(item, "name", "");
+                        if (!cid.empty() && !cname.empty())
+                            categories.push_back(std::make_pair(cid, cname));
+                    }
+                }
+
+                for (i = 0; i < list.Count(); ++i)
+                {
+                    const JsonValue& item = list.At(i);
+                    Channel ch;
+                    ch.id = JsonString(item, "id", "");
+                    ch.isDm = (args->guildId == "@me");
+                    std::string type = JsonString(item, "type", "");
+                    if (type == "2" || type == "4" || type == "13" || ch.id.empty())
+                        continue;
+                    if (ch.isDm)
+                    {
+                        ch.name = BuildDmChannelName(item);
+                    }
+                    else
+                    {
+                        ch.name = JsonString(item, "name", "channel");
+                        std::string parentId = JsonString(item, "parent_id", "");
+                        size_t c = 0;
+                        for (c = 0; c < categories.size(); ++c)
                         {
-                            ch.categoryName = categories[c].second;
-                            break;
+                            if (categories[c].first == parentId)
+                            {
+                                ch.categoryName = categories[c].second;
+                                break;
+                            }
                         }
                     }
+                    EvaluateChannelSendPermission(item, args->guildId, ch);
+                    res->channels.push_back(ch);
                 }
-                EvaluateChannelSendPermission(item, args->guildId, ch);
-                res->channels.push_back(ch);
+                res->ok = true;
             }
-            res->ok = true;
-        }
-        else if (args->op == ASYNC_MESSAGES)
-        {
-            JsonValue list = api.Get(args->path);
-            int i = 0;
-            for (i = list.Count() - 1; i >= 0; --i)
+            else if (args->op == ASYNC_MESSAGES)
             {
-                const JsonValue& item = list.At(i);
-                Message msg;
-                msg.id = JsonString(item, "id", "");
-                msg.content = JsonString(item, "content", "");
-                const JsonValue& author = item.Get("author");
-                msg.author = JsonString(author, "global_name", "");
-                if (msg.author.empty())
-                    msg.author = JsonString(author, "username", "User");
-
-                const JsonValue& ref = item.Get("message_reference");
-                msg.replyToId = JsonString(ref, "message_id", "");
-                const JsonValue& refMsg = item.Get("referenced_message");
-                if (refMsg.GetType() == JsonValue::Object)
+                JsonValue list = api.Get(args->path);
+                int i = 0;
+                for (i = list.Count() - 1; i >= 0; --i)
                 {
-                    const JsonValue& refAuthor = refMsg.Get("author");
-                    msg.replyAuthor = JsonString(refAuthor, "global_name", "");
-                    if (msg.replyAuthor.empty())
-                        msg.replyAuthor = JsonString(refAuthor, "username", "");
-                }
+                    const JsonValue& item = list.At(i);
+                    Message msg;
+                    msg.id = JsonString(item, "id", "");
+                    msg.content = JsonString(item, "content", "");
+                    const JsonValue& author = item.Get("author");
+                    msg.author = JsonString(author, "global_name", "");
+                    if (msg.author.empty())
+                        msg.author = JsonString(author, "username", "User");
 
-                const JsonValue& atts = item.Get("attachments");
-                if (atts.GetType() == JsonValue::Array)
-                {
-                    int a = 0;
-                    for (a = 0; a < atts.Count(); ++a)
+                    const JsonValue& ref = item.Get("message_reference");
+                    msg.replyToId = JsonString(ref, "message_id", "");
+                    const JsonValue& refMsg = item.Get("referenced_message");
+                    if (refMsg.GetType() == JsonValue::Object)
                     {
-                        const JsonValue& attObj = atts.At(a);
-                        AttachmentInfo info;
-                        info.filename = JsonString(attObj, "filename", "attachment");
-                        info.url = JsonString(attObj, "url", "");
-                        info.sizeStr = JsonString(attObj, "size", "");
-                        msg.attachments.push_back(info);
+                        const JsonValue& refAuthor = refMsg.Get("author");
+                        msg.replyAuthor = JsonString(refAuthor, "global_name", "");
+                        if (msg.replyAuthor.empty())
+                            msg.replyAuthor = JsonString(refAuthor, "username", "");
                     }
-                }
 
-                if (!msg.id.empty())
-                    res->messages.push_back(msg);
+                    const JsonValue& atts = item.Get("attachments");
+                    if (atts.GetType() == JsonValue::Array)
+                    {
+                        int a = 0;
+                        for (a = 0; a < atts.Count(); ++a)
+                        {
+                            const JsonValue& attObj = atts.At(a);
+                            AttachmentInfo info;
+                            info.filename = JsonString(attObj, "filename", "attachment");
+                            info.url = JsonString(attObj, "url", "");
+                            info.sizeStr = JsonString(attObj, "size", "");
+                            msg.attachments.push_back(info);
+                        }
+                    }
+
+                    if (!msg.id.empty())
+                        res->messages.push_back(msg);
+                }
+                res->ok = true;
             }
-            res->ok = true;
-        }
-        else if (args->op == ASYNC_SEND)
-        {
-            api.Post(std::string("/channels/") + args->channelId + "/messages",
-                     args->body);
-            res->ok = true;
-        }
-        else if (args->op == ASYNC_EDIT)
-        {
-            api.Patch(std::string("/channels/") + args->channelId + "/messages/" +
-                      args->messageId, args->body);
-            res->ok = true;
-        }
-        else if (args->op == ASYNC_DELETE)
-        {
-            api.Delete(std::string("/channels/") + args->channelId + "/messages/" +
-                       args->messageId);
-            res->ok = true;
+            else if (args->op == ASYNC_SEND)
+            {
+                api.Post(std::string("/channels/") + args->channelId + "/messages",
+                         args->body);
+                res->ok = true;
+            }
+            else if (args->op == ASYNC_EDIT)
+            {
+                api.Patch(std::string("/channels/") + args->channelId + "/messages/" +
+                          args->messageId, args->body);
+                res->ok = true;
+            }
+            else if (args->op == ASYNC_DELETE)
+            {
+                api.Delete(std::string("/channels/") + args->channelId + "/messages/" +
+                           args->messageId);
+                res->ok = true;
+            }
         }
     }
     catch (const std::string& err)
@@ -1715,6 +1739,31 @@ static void HandleAsyncDone(AsyncJobResult* res)
     {
         RefreshAfterWrite = false;
         SetStatus(res->error.empty() ? "Error" : res->error);
+        delete res;
+        return;
+    }
+
+    if (res->op == ASYNC_CHECK_UPDATE)
+    {
+        std::string currentVer = DISCOFI_APP_VERSION_A;
+        bool sameVer = (currentVer == res->latestTag) ||
+                       ("v" + currentVer == res->latestTag) ||
+                       (currentVer == "v" + res->latestTag);
+
+        std::string info = std::string("Current: ") + currentVer +
+                         "\r\nLatest release: " + res->latestTag +
+                         (sameVer ? "\r\nYou are up to date."
+                                  : "\r\nNewer release available.") +
+                         "\r\n" + res->releaseUrl;
+        SetStatus(sameVer ? ("Up to date (" + res->latestTag + ")")
+                          : ("Update: " + res->latestTag));
+        try
+        {
+            TString wideInfo = Utf8ToWide(info);
+            ShowSystemDialog(wideInfo.c_str(), TEXT("Update Check"),
+                             MB_OK | MB_ICONINFORMATION);
+        }
+        catch (const std::string&) {}
         delete res;
         return;
     }
@@ -1806,6 +1855,13 @@ static void HandleAsyncDone(AsyncJobResult* res)
     }
 
     delete res;
+}
+
+static void StartCheckGitHubUpdates()
+{
+    WorkerArgs* args = new WorkerArgs();
+    args->op = ASYNC_CHECK_UPDATE;
+    LaunchAsync(args, "Checking...");
 }
 
 static void StartLoadGuilds()
@@ -2222,10 +2278,10 @@ static void Layout(HWND window)
 
     int comboH = 16;
     int statusH = 13;
-    int topBtnH = 14;
+    int topBtnH = 13;
     int btnH = 15;
     int editH = 16;
-    int gap = 1;
+    int gap = 2;
 
     int y = 1;
     MoveWindow(GuildList, margin, y, width - margin * 2, comboH, TRUE);
@@ -2237,9 +2293,9 @@ static void Layout(HWND window)
     MoveWindow(OlderButton, margin, y, width - margin * 2, topBtnH, TRUE);
     y += topBtnH + gap;
 
-    int bottomControlsH = editH + btnH * 2 + gap * 3 + 1;
+    int bottomBarH = editH + btnH * 2 + gap * 3 + 1;
     int msgTop = y;
-    int msgH = height - msgTop - bottomControlsH;
+    int msgH = height - msgTop - bottomBarH;
     if (msgH < 28) msgH = 28;
 
     MoveWindow(MessageList, margin, msgTop, width - margin * 2, msgH, TRUE);
@@ -2248,18 +2304,17 @@ static void Layout(HWND window)
     MoveWindow(MessageEdit, margin, editY, width - margin * 2, editH, TRUE);
 
     int row1Y = editY + editH + gap;
-    int sendW = (width - margin * 2 - gap) * 2 / 3;
-    int rplW = (width - margin * 2 - gap) - sendW;
-    MoveWindow(SendButton, margin, row1Y, sendW, btnH, TRUE);
-    MoveWindow(ReplyButton, margin + sendW + gap, row1Y, rplW, btnH, TRUE);
+    int halfW = (width - margin * 2 - gap) / 2;
+    MoveWindow(SendButton, margin, row1Y, halfW, btnH, TRUE);
+    MoveWindow(ReplyButton, margin + halfW + gap, row1Y,
+               width - margin - (margin + halfW + gap), btnH, TRUE);
 
     int row2Y = row1Y + btnH + gap;
-    int bW = (width - margin * 2 - gap * 3) / 4;
-    MoveWindow(RefreshButton, margin, row2Y, bW, btnH, TRUE);
-    MoveWindow(EditButton, margin + (bW + gap), row2Y, bW, btnH, TRUE);
-    MoveWindow(DeleteButton, margin + (bW + gap) * 2, row2Y, bW, btnH, TRUE);
-    MoveWindow(NewerButton, margin + (bW + gap) * 3, row2Y,
-               width - margin - (margin + (bW + gap) * 3), btnH, TRUE);
+    int thirdW = (width - margin * 2 - gap * 2) / 3;
+    MoveWindow(RefreshButton, margin, row2Y, thirdW, btnH, TRUE);
+    MoveWindow(EditButton, margin + thirdW + gap, row2Y, thirdW, btnH, TRUE);
+    MoveWindow(DeleteButton, margin + (thirdW + gap) * 2, row2Y,
+               width - margin - (margin + (thirdW + gap) * 2), btnH, TRUE);
 }
 
 static void AttachButtonSubclass(HWND btn)
@@ -2291,7 +2346,7 @@ static void CreateControls(HWND window)
                           WS_VSCROLL | WS_TABSTOP, ID_GUILDS, window);
     ChannelList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
                             WS_VSCROLL | WS_TABSTOP, ID_CHANNELS, window);
-    OlderButton = AddControl(TEXT("BUTTON"), TEXT("Load older messages"),
+    OlderButton = AddControl(TEXT("BUTTON"), TEXT("Load older"),
                            BS_PUSHBUTTON | WS_TABSTOP, ID_OLDER, window);
     MessageList = AddControl(TEXT("LISTBOX"), TEXT(""),
                            LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL |
@@ -2300,19 +2355,19 @@ static void CreateControls(HWND window)
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
     NewerButton = AddControl(TEXT("BUTTON"), TEXT("New"), BS_PUSHBUTTON,
                             ID_NEWER, window);
-    RefreshButton = AddControl(TEXT("BUTTON"), TEXT("Ref"), BS_PUSHBUTTON |
+    RefreshButton = AddControl(TEXT("BUTTON"), TEXT("Refresh"), BS_PUSHBUTTON |
                               WS_TABSTOP, ID_REFRESH, window);
     TypingButton = AddControl(TEXT("BUTTON"), TEXT("Typ"), BS_PUSHBUTTON,
                               ID_TYPING, window);
     SendButton = AddControl(TEXT("BUTTON"), TEXT("Send"), BS_PUSHBUTTON |
                            WS_TABSTOP, ID_SEND, window);
-    ReplyButton = AddControl(TEXT("BUTTON"), TEXT("Rpl"), BS_PUSHBUTTON |
+    ReplyButton = AddControl(TEXT("BUTTON"), TEXT("Reply"), BS_PUSHBUTTON |
                             WS_TABSTOP, ID_REPLY, window);
     PingButton = AddControl(TEXT("BUTTON"), TEXT("P:On"), BS_PUSHBUTTON,
                            ID_PING, window);
     EditButton = AddControl(TEXT("BUTTON"), TEXT("Edit"), BS_PUSHBUTTON |
                            WS_TABSTOP, ID_EDIT, window);
-    DeleteButton = AddControl(TEXT("BUTTON"), TEXT("Del"), BS_PUSHBUTTON |
+    DeleteButton = AddControl(TEXT("BUTTON"), TEXT("Delete"), BS_PUSHBUTTON |
                              WS_TABSTOP, ID_DELETE, window);
     LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON,
                              ID_LOGOUT, window);
