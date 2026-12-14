@@ -80,6 +80,8 @@ struct Channel
     std::string name;
     std::string categoryName;
     bool isDm;
+    bool canSend;
+    std::string lockReason;
 };
 
 struct Message
@@ -163,6 +165,7 @@ enum ControlId
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
 static const char* DefaultTlspProxy = "http://127.0.0.1:80";
+static const unsigned __int64 PERM_SEND_MESSAGES = 0x0000000000000800ui64;
 
 static HINSTANCE AppInstance;
 static HWND MainWindow;
@@ -251,6 +254,7 @@ static void SetupSmartphoneSoftkeys(HWND window);
 static void CleanupSmartphoneSoftkeys(HWND window);
 static void CloseActiveMenu();
 static void PopulateMessageList(bool selectNewest);
+static void UpdateSendControlsForSelectedChannel();
 
 static void RecreateSystemBrushes()
 {
@@ -366,17 +370,22 @@ static std::string TrimProxyUrl(const std::string& raw)
     return raw.substr(start, end - start);
 }
 
-static unsigned __int64 ParseSnowflake(const std::string& idStr)
+static unsigned __int64 ParseUint64Dec(const std::string& str)
 {
     unsigned __int64 value = 0;
     size_t i = 0;
-    for (i = 0; i < idStr.size(); ++i)
+    for (i = 0; i < str.size(); ++i)
     {
-        char c = idStr[i];
+        char c = str[i];
         if (c < '0' || c > '9') return 0;
         value = value * 10 + (unsigned __int64)(c - '0');
     }
     return value;
+}
+
+static unsigned __int64 ParseSnowflake(const std::string& idStr)
+{
+    return ParseUint64Dec(idStr);
 }
 
 static std::string FormatSnowflakeTime(const std::string& idStr)
@@ -484,6 +493,120 @@ static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
         ForceFullScreenRedraw();
     }
     return result;
+}
+
+static std::string ToLowerAscii(const std::string& s)
+{
+    std::string out = s;
+    size_t i = 0;
+    for (i = 0; i < out.size(); ++i)
+    {
+        if (out[i] >= 'A' && out[i] <= 'Z')
+            out[i] = (char)(out[i] - 'A' + 'a');
+    }
+    return out;
+}
+
+static bool IsReadOnlyChannelName(const std::string& name)
+{
+    std::string low = ToLowerAscii(name);
+    if (low.find("rule") != std::string::npos) return true;
+    if (low.find("announce") != std::string::npos) return true;
+    if (low.find("read-only") != std::string::npos) return true;
+    if (low.find("readonly") != std::string::npos) return true;
+    if (low == "info" || low == "information" || low == "welcome") return true;
+    return false;
+}
+
+static void EvaluateChannelSendPermission(const JsonValue& item,
+                                         const std::string& guildId,
+                                         Channel& outChannel)
+{
+    outChannel.canSend = true;
+    outChannel.lockReason = "";
+
+    if (!outChannel.isDm && IsReadOnlyChannelName(outChannel.name))
+    {
+        outChannel.canSend = false;
+        outChannel.lockReason = "Read-only / rules channel name.";
+    }
+
+    std::string permsStr;
+    const JsonValue& permsVal = item.Get("permissions");
+    if (permsVal.GetType() == JsonValue::String ||
+        permsVal.GetType() == JsonValue::Number)
+    {
+        permsStr = permsVal.AsString();
+    }
+    if (!permsStr.empty())
+    {
+        unsigned __int64 perms = ParseUint64Dec(permsStr);
+        if ((perms & PERM_SEND_MESSAGES) == 0)
+        {
+            outChannel.canSend = false;
+            outChannel.lockReason = "No Send Messages permission.";
+            return;
+        }
+    }
+
+    const JsonValue& overwrites = item.Get("permission_overwrites");
+    if (overwrites.GetType() == JsonValue::Array)
+    {
+        int i = 0;
+        for (i = 0; i < overwrites.Count(); ++i)
+        {
+            const JsonValue& ow = overwrites.At(i);
+            std::string owId = ow.Get("id").GetType() == JsonValue::String ||
+                               ow.Get("id").GetType() == JsonValue::Number
+                ? ow.Get("id").AsString() : "";
+            if (!guildId.empty() && owId == guildId)
+            {
+                std::string denyStr = ow.Get("deny").GetType() == JsonValue::String ||
+                                      ow.Get("deny").GetType() == JsonValue::Number
+                    ? ow.Get("deny").AsString() : "";
+                unsigned __int64 denyBits = ParseUint64Dec(denyStr);
+                if ((denyBits & PERM_SEND_MESSAGES) != 0)
+                {
+                    outChannel.canSend = false;
+                    outChannel.lockReason = "Send Messages denied in channel.";
+                    return;
+                }
+            }
+        }
+    }
+}
+
+static bool CanSendInCurrentChannel(std::string* outReason)
+{
+    if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size())
+    {
+        if (outReason) *outReason = "Select a channel first.";
+        return false;
+    }
+    const Channel& ch = Channels[SelectedChannel];
+    if (!ch.canSend)
+    {
+        if (outReason)
+        {
+            *outReason = ch.lockReason.empty()
+                ? "Sending is blocked in this channel."
+                : ch.lockReason;
+        }
+        return false;
+    }
+    return true;
+}
+
+static void UpdateSendControlsForSelectedChannel()
+{
+    bool allowed = false;
+    if (SelectedChannel >= 0 && (size_t)SelectedChannel < Channels.size())
+        allowed = Channels[SelectedChannel].canSend;
+
+    if (SendButton != 0)
+        SetWindowText(SendButton, allowed ? TEXT("Send") : TEXT("Locked"));
+    if (ReplyButton != 0)
+        SetWindowText(ReplyButton, allowed ? TEXT("Rpl") : TEXT("Locked"));
 }
 
 static void OnLeftSoftkey()
@@ -1155,6 +1278,7 @@ static void ShowChat()
     ShowWindow(PingButton, SW_HIDE);
     ShowWindow(LogoutButton, SW_HIDE);
 
+    UpdateSendControlsForSelectedChannel();
     UpdateSoftkeys();
     if (!LoggedInUsername.empty())
         SetStatus("Logged in: " + LoggedInUsername);
@@ -1333,6 +1457,7 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                         }
                     }
                 }
+                EvaluateChannelSendPermission(item, args->guildId, ch);
                 res->channels.push_back(ch);
             }
             res->ok = true;
@@ -1460,11 +1585,12 @@ static void HandleAsyncDone(AsyncJobResult* res)
         for (i = 0; i < Channels.size(); ++i)
         {
             const Channel& ch = Channels[i];
-            std::string label = ch.isDm
+            std::string lockPrefix = ch.canSend ? "" : "[LOCK] ";
+            std::string label = lockPrefix + (ch.isDm
                 ? ("[DM] " + ch.name)
                 : (!ch.categoryName.empty()
                     ? ("[" + ch.categoryName + "] #" + ch.name)
-                    : ("#" + ch.name));
+                    : ("#" + ch.name)));
             AddComboItem(ChannelList, label);
         }
         if (!Channels.empty())
@@ -1473,6 +1599,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
             SelectedChannel = 0;
         }
         UpdatingLists = false;
+        UpdateSendControlsForSelectedChannel();
         delete res;
         if (SelectedChannel >= 0)
             StartLoadMessages("", "", true);
@@ -1485,7 +1612,15 @@ static void HandleAsyncDone(AsyncJobResult* res)
     {
         Messages = res->messages;
         PopulateMessageList(res->selectNewest);
-        SetStatus("Ready");
+        if (SelectedChannel >= 0 && (size_t)SelectedChannel < Channels.size() &&
+            !Channels[SelectedChannel].canSend)
+        {
+            SetStatus("Read-only channel (send blocked)");
+        }
+        else
+        {
+            SetStatus("Ready");
+        }
         delete res;
         return;
     }
@@ -1526,6 +1661,7 @@ static void StartLoadChannels(int guildIndex)
     SelectedMessageIdx = -1;
     SendMessage(ChannelList, CB_RESETCONTENT, 0, 0);
     SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
+    UpdateSendControlsForSelectedChannel();
 
     WorkerArgs* args = new WorkerArgs();
     args->op = ASYNC_CHANNELS;
@@ -1564,8 +1700,7 @@ static void StartLoadMessages(const std::string& paginationType,
 static void SendTypingIndicator()
 {
     if (!AutoSendTyping) return;
-    if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size())
-        return;
+    if (!CanSendInCurrentChannel(0)) return;
     DWORD now = GetTickCount();
     if (LastTypingTick != 0 && (now - LastTypingTick) < 10000)
         return;
@@ -1758,8 +1893,18 @@ static void StartSendChatMessage(bool asReply)
 {
     try
     {
-        if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size())
-            throw std::string("Select a channel first.");
+        std::string blockReason;
+        if (!CanSendInCurrentChannel(&blockReason))
+        {
+            SetStatus("Blocked: " + blockReason);
+            TString wideReason(Utf8ToWide(
+                "Sending is disabled in this channel to avoid accidental posts.\r\n" +
+                blockReason));
+            ShowSystemDialog(wideReason.c_str(), TEXT("Channel Locked"),
+                             MB_OK | MB_ICONEXCLAMATION);
+            return;
+        }
+
         std::string content = ReadControlUtf8(MessageEdit);
         if (content.find_first_not_of(" \t\r\n") == std::string::npos) return;
 
@@ -1793,8 +1938,13 @@ static void StartEditMessage()
 {
     try
     {
-        if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size() ||
-            SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
+        std::string blockReason;
+        if (!CanSendInCurrentChannel(&blockReason))
+        {
+            SetStatus("Blocked: " + blockReason);
+            return;
+        }
+        if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
             throw std::string("Select a message to edit.");
         std::string content = ReadControlUtf8(MessageEdit);
         if (content.empty()) throw std::string("Enter replacement text.");
@@ -2134,6 +2284,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             else if (LOWORD(wParam) == ID_CHANNELS)
             {
                 SelectedChannel = (int)SendMessage(ChannelList, CB_GETCURSEL, 0, 0);
+                UpdateSendControlsForSelectedChannel();
                 StartLoadMessages("", "", true);
             }
             return 0;
