@@ -12,6 +12,8 @@ public:
     JsonValue Post(const std::string& path, const std::string& jsonBody);
     JsonValue Patch(const std::string& path, const std::string& jsonBody);
     void Delete(const std::string& path);
+    JsonValue GetUrl(const std::string& fullUrl);
+    std::string GetUrlRaw(const std::string& fullUrl);
 
 private:
     std::string proxy_;
