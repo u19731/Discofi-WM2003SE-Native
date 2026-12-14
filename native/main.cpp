@@ -250,7 +250,7 @@ static void SetSoftkeyOverrides(HWND window, bool enabled);
 static void SetupSmartphoneSoftkeys(HWND window);
 static void CleanupSmartphoneSoftkeys(HWND window);
 static void CloseActiveMenu();
-static void RenderWrappedMessages(bool selectNewest);
+static void PopulateMessageList(bool selectNewest);
 
 static void RecreateSystemBrushes()
 {
@@ -453,7 +453,7 @@ static void SetStatus(const std::string& value)
         {
             TString wide(Utf8ToWide(value));
             SetWindowText(StatusText, wide.c_str());
-            InvalidateRect(StatusText, 0, FALSE);
+            InvalidateRect(StatusText, 0, TRUE);
         }
         catch (const std::string&) {}
     }
@@ -724,33 +724,41 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
         }
         else if (hwnd == MessageList)
         {
+            int total = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
             if (wParam == VK_UP)
             {
-                if (!Messages.empty())
+                if (total > 0)
                 {
-                    if (SelectedMessageIdx < 0)
-                        SelectedMessageIdx = (int)Messages.size() - 1;
-                    else if (SelectedMessageIdx > 0)
-                        --SelectedMessageIdx;
-                    RenderWrappedMessages(false);
+                    int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+                    if (cur < 0 || cur >= total) cur = total - 1;
+                    else if (cur > 0) --cur;
+                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
+                    SelectedMessageIdx = cur;
                 }
                 return 0;
             }
             if (wParam == VK_DOWN)
             {
-                if (!Messages.empty())
+                if (total > 0)
                 {
-                    if (SelectedMessageIdx < 0)
-                        SelectedMessageIdx = 0;
-                    else if ((size_t)SelectedMessageIdx + 1 < Messages.size())
-                        ++SelectedMessageIdx;
-                    else
-                    {
-                        CycleFocus(FALSE);
-                        return 0;
-                    }
-                    RenderWrappedMessages(false);
+                    int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+                    if (cur < 0) cur = total - 1;
+                    else if (cur + 1 < total) ++cur;
+                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
+                    SelectedMessageIdx = cur;
                 }
+                return 0;
+            }
+            if (wParam == VK_RIGHT)
+            {
+                if (MessageEdit && IsWindowVisible(MessageEdit))
+                    SetFocus(MessageEdit);
+                return 0;
+            }
+            if (wParam == VK_LEFT)
+            {
+                if (GuildList && IsWindowVisible(GuildList))
+                    SetFocus(GuildList);
                 return 0;
             }
             if (wParam == VK_RETURN)
@@ -780,18 +788,15 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
     {
         if (InterceptSoftkey(wParam))
             return 0;
-        if (hwnd != MessageList)
+        if (wParam == VK_UP)
         {
-            if (wParam == VK_UP)
-            {
-                CycleFocus(TRUE);
-                return 0;
-            }
-            if (wParam == VK_DOWN)
-            {
-                CycleFocus(FALSE);
-                return 0;
-            }
+            CycleFocus(TRUE);
+            return 0;
+        }
+        if (wParam == VK_DOWN)
+        {
+            CycleFocus(FALSE);
+            return 0;
         }
         if (wParam == VK_RETURN)
         {
@@ -814,8 +819,6 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
         return CallWindowProc(OrigTokenEditProc, hwnd, msg, wParam, lParam);
     if (hwnd == MessageEdit && OrigMessageEditProc)
         return CallWindowProc(OrigMessageEditProc, hwnd, msg, wParam, lParam);
-    if (hwnd == MessageList && OrigMessageListProc)
-        return CallWindowProc(OrigMessageListProc, hwnd, msg, wParam, lParam);
     return DefWindowProc(hwnd, msg, wParam, lParam);
 }
 
@@ -971,14 +974,14 @@ static void BuildFocusOrder(std::vector<HWND>& out)
     {
         candidates[count++] = GuildList;
         candidates[count++] = ChannelList;
+        candidates[count++] = OlderButton;
+        candidates[count++] = MessageList;
         candidates[count++] = MessageEdit;
         candidates[count++] = SendButton;
         candidates[count++] = ReplyButton;
-        candidates[count++] = OlderButton;
         candidates[count++] = RefreshButton;
         candidates[count++] = EditButton;
         candidates[count++] = DeleteButton;
-        candidates[count++] = MessageList;
     }
 
     int i = 0;
@@ -1138,11 +1141,11 @@ static void ShowChat()
     ShowWindow(GuildList, SW_SHOW);
     ShowWindow(ChannelList, SW_SHOW);
     ShowWindow(StatusText, SW_SHOW);
+    ShowWindow(OlderButton, SW_SHOW);
     ShowWindow(MessageList, SW_SHOW);
     ShowWindow(MessageEdit, SW_SHOW);
     ShowWindow(SendButton, SW_SHOW);
     ShowWindow(ReplyButton, SW_SHOW);
-    ShowWindow(OlderButton, SW_SHOW);
     ShowWindow(RefreshButton, SW_SHOW);
     ShowWindow(EditButton, SW_SHOW);
     ShowWindow(DeleteButton, SW_SHOW);
@@ -1192,13 +1195,14 @@ static std::string BuildDmChannelName(const JsonValue& item)
     return combined.empty() ? "Direct Message" : combined;
 }
 
-static void RenderWrappedMessages(bool selectNewest)
+static void PopulateMessageList(bool selectNewest)
 {
     if (MessageList == 0) return;
+    SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
+
     if (Messages.empty())
     {
         SelectedMessageIdx = -1;
-        SetWindowText(MessageList, TEXT(""));
         return;
     }
 
@@ -1208,97 +1212,48 @@ static void RenderWrappedMessages(bool selectNewest)
         SelectedMessageIdx = (int)Messages.size() - 1;
     }
 
-    RECT rc;
-    GetClientRect(MessageList, &rc);
-    int innerWidth = (rc.right - rc.left) - 10;
-    if (innerWidth < 40) innerWidth = 40;
-
-    HDC hdc = GetDC(MessageList);
-    HFONT oldFont = 0;
-    HFONT ctlFont = (HFONT)SendMessage(MessageList, WM_GETFONT, 0, 0);
-    if (hdc != 0 && ctlFont != 0)
-        oldFont = (HFONT)SelectObject(hdc, ctlFont);
-
-    std::string combined;
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
     {
         const Message& m = Messages[idx];
-        std::string prefix = ((int)idx == SelectedMessageIdx) ? "> " : "  ";
         std::string timeStr = FormatSnowflakeTime(m.id);
-        std::string header = prefix;
-        if (!timeStr.empty()) header += "[" + timeStr + "] ";
-        if (!m.replyToId.empty()) header += "[R] ";
-        header += m.author + ": ";
+        std::string line;
+        if (!timeStr.empty()) line += "[" + timeStr + "] ";
+        if (!m.replyToId.empty()) line += "[R] ";
+        line += m.author + ": ";
 
-        std::string cleanContent;
         size_t c = 0;
         for (c = 0; c < m.content.size(); ++c)
         {
             char ch = m.content[c];
-            if (ch == '\r' || ch == '\n') cleanContent += ' ';
-            else cleanContent += ch;
+            if (ch == '\r' || ch == '\n') line += ' ';
+            else line += ch;
         }
 
-        std::string fullLine = header + cleanContent;
-        std::string wrappedLine;
-        size_t pos = 0;
-        while (pos < fullLine.size())
+        try
         {
-            size_t len = 1;
-            if (hdc != 0)
-            {
-                try
-                {
-                    TString wideRem = Utf8ToWide(fullLine.substr(pos));
-                    int fitCount = 0;
-                    if (!wideRem.empty() &&
-                        GetTextExtentExPointW(hdc, wideRem.c_str(),
-                                              (int)wideRem.size(), innerWidth,
-                                              &fitCount, 0, 0))
-                    {
-                        if (fitCount < 1) fitCount = 1;
-                        if ((size_t)fitCount > wideRem.size())
-                            fitCount = (int)wideRem.size();
-                        std::string fittedUtf8 =
-                            WideToUtf8(wideRem.substr(0, (size_t)fitCount));
-                        if (!fittedUtf8.empty())
-                            len = fittedUtf8.size();
-                    }
-                }
-                catch (const std::string&)
-                {
-                    len = (fullLine.size() - pos > 26)
-                        ? 26 : (fullLine.size() - pos);
-                }
-            }
-            else
-            {
-                len = (fullLine.size() - pos > 26) ? 26 : (fullLine.size() - pos);
-            }
-            if (!wrappedLine.empty()) wrappedLine += "\r\n  ";
-            wrappedLine += fullLine.substr(pos, len);
-            pos += len;
+            TString wideLine = Utf8ToWide(line);
+            SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)wideLine.c_str());
         }
-
-        if (!combined.empty()) combined += "\r\n";
-        combined += wrappedLine;
+        catch (const std::string&)
+        {
+            SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)TEXT(""));
+        }
     }
 
-    if (hdc != 0)
+    int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
+    if (count > 0)
     {
-        if (oldFont != 0) SelectObject(hdc, oldFont);
-        ReleaseDC(MessageList, hdc);
-    }
-
-    TString wideText(Utf8ToWide(combined));
-    SetWindowText(MessageList, wideText.c_str());
-
-    int lineCount = (int)SendMessage(MessageList, EM_GETLINECOUNT, 0, 0);
-    if (lineCount > 0)
-    {
-        int targetLine = selectNewest ? (lineCount - 1) : 0;
-        SendMessage(MessageList, EM_LINESCROLL, 0, targetLine);
+        int target = SelectedMessageIdx;
+        if (target < 0 || target >= count) target = count - 1;
+        SendMessage(MessageList, LB_SETCURSEL, (WPARAM)target, 0);
+        if (selectNewest)
+        {
+            int topIdx = count - 4;
+            if (topIdx < 0) topIdx = 0;
+            SendMessage(MessageList, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
+        }
+        SelectedMessageIdx = target;
     }
 }
 
@@ -1500,7 +1455,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
         SelectedChannel = -1;
         SelectedMessageIdx = -1;
         SendMessage(ChannelList, CB_RESETCONTENT, 0, 0);
-        SetWindowText(MessageList, TEXT(""));
+        SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
         size_t i = 0;
         for (i = 0; i < Channels.size(); ++i)
         {
@@ -1529,7 +1484,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
     if (res->op == ASYNC_MESSAGES)
     {
         Messages = res->messages;
-        RenderWrappedMessages(res->selectNewest);
+        PopulateMessageList(res->selectNewest);
         SetStatus("Ready");
         delete res;
         return;
@@ -1570,7 +1525,7 @@ static void StartLoadChannels(int guildIndex)
     SelectedChannel = -1;
     SelectedMessageIdx = -1;
     SendMessage(ChannelList, CB_RESETCONTENT, 0, 0);
-    SetWindowText(MessageList, TEXT(""));
+    SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
 
     WorkerArgs* args = new WorkerArgs();
     args->op = ASYNC_CHANNELS;
@@ -1588,7 +1543,7 @@ static void StartLoadMessages(const std::string& paginationType,
         return;
     int countLimit = MessageLoadCount;
     if (countLimit < 1) countLimit = 1;
-    if (countLimit > 50) countLimit = 50;
+    if (countLimit > 25) countLimit = 25;
 
     char limitBuf[32];
     sprintf(limitBuf, "/channels/%s/messages?limit=%d",
@@ -1928,20 +1883,29 @@ static void Layout(HWND window)
     if (!InChatView)
     {
         int btnW = (width - margin * 2 - 2) / 2;
-        MoveWindow(ProxyLabel, margin, 2, width - margin * 2, 13, TRUE);
-        MoveWindow(ProxyEdit, margin, 16, width - margin * 2, 17, TRUE);
-        MoveWindow(TokenLabel, margin, 36, width - margin * 2, 13, TRUE);
-        MoveWindow(TokenEdit, margin, 50, width - margin * 2, 17, TRUE);
-        MoveWindow(ImportTokenButton, margin, 70, btnW, 18, TRUE);
-        MoveWindow(LoginButton, margin + btnW + 2, 70,
-                   width - margin - (margin + btnW + 2), 18, TRUE);
-        MoveWindow(StatusText, margin, 91, width - margin * 2, 26, TRUE);
+        int y = 2;
+        MoveWindow(ProxyLabel, margin, y, width - margin * 2, 13, TRUE);
+        y += 14;
+        MoveWindow(ProxyEdit, margin, y, width - margin * 2, 16, TRUE);
+        y += 19;
+        MoveWindow(TokenLabel, margin, y, width - margin * 2, 13, TRUE);
+        y += 14;
+        MoveWindow(TokenEdit, margin, y, width - margin * 2, 16, TRUE);
+        y += 19;
+        MoveWindow(ImportTokenButton, margin, y, btnW, 17, TRUE);
+        MoveWindow(LoginButton, margin + btnW + 2, y,
+                   width - margin - (margin + btnW + 2), 17, TRUE);
+        y += 20;
+        int statusH = height - y - 2;
+        if (statusH < 14) statusH = 14;
+        MoveWindow(StatusText, margin, y, width - margin * 2, statusH, TRUE);
         return;
     }
 
     int comboH = 16;
-    int statusH = 12;
-    int btnH = 16;
+    int statusH = 13;
+    int topBtnH = 14;
+    int btnH = 15;
     int editH = 16;
     int gap = 1;
 
@@ -1952,11 +1916,13 @@ static void Layout(HWND window)
     y += comboH + gap;
     MoveWindow(StatusText, margin, y, width - margin * 2, statusH, TRUE);
     y += statusH + gap;
+    MoveWindow(OlderButton, margin, y, width - margin * 2, topBtnH, TRUE);
+    y += topBtnH + gap;
 
     int bottomControlsH = editH + btnH * 2 + gap * 3 + 1;
     int msgTop = y;
     int msgH = height - msgTop - bottomControlsH;
-    if (msgH < 24) msgH = 24;
+    if (msgH < 28) msgH = 28;
 
     MoveWindow(MessageList, margin, msgTop, width - margin * 2, msgH, TRUE);
 
@@ -1971,14 +1937,11 @@ static void Layout(HWND window)
 
     int row2Y = row1Y + btnH + gap;
     int bW = (width - margin * 2 - gap * 3) / 4;
-    MoveWindow(OlderButton, margin, row2Y, bW, btnH, TRUE);
-    MoveWindow(RefreshButton, margin + (bW + gap), row2Y, bW, btnH, TRUE);
-    MoveWindow(EditButton, margin + (bW + gap) * 2, row2Y, bW, btnH, TRUE);
-    MoveWindow(DeleteButton, margin + (bW + gap) * 3, row2Y,
+    MoveWindow(RefreshButton, margin, row2Y, bW, btnH, TRUE);
+    MoveWindow(EditButton, margin + (bW + gap), row2Y, bW, btnH, TRUE);
+    MoveWindow(DeleteButton, margin + (bW + gap) * 2, row2Y, bW, btnH, TRUE);
+    MoveWindow(NewerButton, margin + (bW + gap) * 3, row2Y,
                width - margin - (margin + (bW + gap) * 3), btnH, TRUE);
-
-    if (Messages.size() > 0)
-        RenderWrappedMessages(false);
 }
 
 static void AttachButtonSubclass(HWND btn)
@@ -2010,14 +1973,13 @@ static void CreateControls(HWND window)
                           WS_VSCROLL | WS_TABSTOP, ID_GUILDS, window);
     ChannelList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
                             WS_VSCROLL | WS_TABSTOP, ID_CHANNELS, window);
-    MessageList = AddControl(TEXT("EDIT"), TEXT(""),
-                           ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL |
-                           WS_VSCROLL | WS_BORDER | WS_TABSTOP,
-                           ID_MESSAGES, window);
+    OlderButton = AddControl(TEXT("BUTTON"), TEXT("Load older messages"),
+                           BS_PUSHBUTTON | WS_TABSTOP, ID_OLDER, window);
+    MessageList = AddControl(TEXT("LISTBOX"), TEXT(""),
+                           LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL |
+                           WS_BORDER | WS_TABSTOP, ID_MESSAGES, window);
     MessageEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER |
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
-    OlderButton = AddControl(TEXT("BUTTON"), TEXT("Old"), BS_PUSHBUTTON |
-                            WS_TABSTOP, ID_OLDER, window);
     NewerButton = AddControl(TEXT("BUTTON"), TEXT("New"), BS_PUSHBUTTON,
                             ID_NEWER, window);
     RefreshButton = AddControl(TEXT("BUTTON"), TEXT("Ref"), BS_PUSHBUTTON |
@@ -2052,12 +2014,12 @@ static void CreateControls(HWND window)
                                                (LONG)EditSubclassProc);
     OrigMessageEditProc = (WNDPROC)SetWindowLong(MessageEdit, GWL_WNDPROC,
                                                  (LONG)EditSubclassProc);
-    OrigMessageListProc = (WNDPROC)SetWindowLong(MessageList, GWL_WNDPROC,
-                                                 (LONG)EditSubclassProc);
 
     OrigGuildListProc = (WNDPROC)SetWindowLong(GuildList, GWL_WNDPROC,
                                                (LONG)ListSubclassProc);
     OrigChannelListProc = (WNDPROC)SetWindowLong(ChannelList, GWL_WNDPROC,
+                                                 (LONG)ListSubclassProc);
+    OrigMessageListProc = (WNDPROC)SetWindowLong(MessageList, GWL_WNDPROC,
                                                  (LONG)ListSubclassProc);
 
     std::string loadedProxy = Storage::LoadProxy();
@@ -2174,6 +2136,11 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
                 SelectedChannel = (int)SendMessage(ChannelList, CB_GETCURSEL, 0, 0);
                 StartLoadMessages("", "", true);
             }
+            return 0;
+        }
+        if (LOWORD(wParam) == ID_MESSAGES && HIWORD(wParam) == LBN_SELCHANGE)
+        {
+            SelectedMessageIdx = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
             return 0;
         }
         return 0;
