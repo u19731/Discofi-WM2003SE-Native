@@ -111,7 +111,8 @@ enum AsyncOpType
     ASYNC_SEND,
     ASYNC_EDIT,
     ASYNC_DELETE,
-    ASYNC_CHECK_UPDATE
+    ASYNC_CHECK_UPDATE,
+    ASYNC_DOWNLOAD_UPDATE
 };
 
 struct AsyncJobResult
@@ -126,6 +127,9 @@ struct AsyncJobResult
     std::string focusMessageId;
     std::string latestTag;
     std::string releaseUrl;
+    std::string exeAssetUrl;
+    std::string exeAssetName;
+    std::string downloadedPath;
 };
 
 struct WorkerArgs
@@ -140,6 +144,8 @@ struct WorkerArgs
     std::string body;
     bool selectNewest;
     std::string focusMessageId;
+    std::string exeAssetUrl;
+    std::string exeAssetName;
 };
 
 enum ControlId
@@ -248,6 +254,8 @@ static void StartLoadMessages(const std::string& paginationType,
                               const std::string& anchorId, bool selectNewest,
                               const std::string& focusMessageId = "");
 static void StartCheckGitHubUpdates();
+static void StartDownloadReleaseExe(const std::string& assetUrl,
+                                     const std::string& assetName);
 static void ImportTokenFromFile();
 static void Login();
 static void StartSendChatMessage(bool asReply);
@@ -393,6 +401,16 @@ static std::string TrimProxyUrl(const std::string& raw)
     return raw.substr(start, end - start);
 }
 
+static std::string ResolveEffectiveProxy()
+{
+    std::string p = TrimProxyUrl(CurrentProxy);
+    if (p.empty())
+        p = TrimProxyUrl(Storage::LoadProxy());
+    if (p.empty())
+        p = DefaultTlspProxy;
+    return p;
+}
+
 static unsigned __int64 ParseUint64Dec(const std::string& str)
 {
     unsigned __int64 value = 0;
@@ -528,6 +546,40 @@ static std::string ToLowerAscii(const std::string& s)
             out[i] = (char)(out[i] - 'A' + 'a');
     }
     return out;
+}
+
+static bool EndsWithIgnoreCase(const std::string& s, const std::string& suffix)
+{
+    if (s.size() < suffix.size()) return false;
+    std::string a = ToLowerAscii(s.substr(s.size() - suffix.size()));
+    std::string b = ToLowerAscii(suffix);
+    return a == b;
+}
+
+static std::string SanitizeExeFilename(const std::string& rawName)
+{
+    std::string name = rawName;
+    size_t slashPos = name.find_last_of("/\\");
+    if (slashPos != std::string::npos)
+        name = name.substr(slashPos + 1);
+
+    std::string cleaned;
+    size_t i = 0;
+    for (i = 0; i < name.size(); ++i)
+    {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 32 || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|')
+            cleaned += '_';
+        else
+            cleaned += (char)c;
+    }
+
+    if (cleaned.empty())
+        cleaned = "Discofi.exe";
+    else if (!EndsWithIgnoreCase(cleaned, ".exe"))
+        cleaned += ".exe";
+    return cleaned;
 }
 
 static bool IsReadOnlyChannelName(const std::string& name)
@@ -1531,6 +1583,75 @@ static void PopulateMessageList(bool selectNewest,
     }
 }
 
+static std::string ExtractReleaseExeAsset(const JsonValue& rel,
+                                          std::string& outName)
+{
+    outName = "Discofi.exe";
+    const JsonValue& assets = rel.Get("assets");
+    if (assets.GetType() == JsonValue::Array)
+    {
+        int i = 0;
+        for (i = 0; i < assets.Count(); ++i)
+        {
+            const JsonValue& asset = assets.At(i);
+            std::string name = JsonString(asset, "name", "");
+            std::string url = JsonString(asset, "browser_download_url", "");
+            if (url.empty())
+                url = JsonString(asset, "url", "");
+            if (!url.empty() && EndsWithIgnoreCase(name, ".exe"))
+            {
+                outName = SanitizeExeFilename(name);
+                return url;
+            }
+        }
+    }
+    return "";
+}
+
+static std::string DownloadExeToSameFolder(const std::string& proxy,
+                                          const std::string& assetUrl,
+                                          const std::string& assetName)
+{
+    if (assetUrl.empty())
+        throw std::string("No .exe download URL found in release.");
+
+    std::string safeName = SanitizeExeFilename(assetName);
+    std::string tempName = safeName + ".tmp";
+
+    TString finalPathW = GetAppFolderFile(safeName.c_str());
+    TString tempPathW = GetAppFolderFile(tempName.c_str());
+
+    DiscordApi api(proxy, "");
+    std::string binaryData = api.GetRaw(assetUrl);
+    if (binaryData.empty())
+        throw std::string("Downloaded .exe is empty.");
+
+    HANDLE hFile = CreateFile(tempPathW.c_str(), GENERIC_WRITE, 0, 0,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (hFile == INVALID_HANDLE_VALUE)
+        throw std::string("Could not create temporary .exe file.");
+
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, binaryData.data(), (DWORD)binaryData.size(),
+                        &written, 0);
+    CloseHandle(hFile);
+
+    if (!ok || written != (DWORD)binaryData.size())
+    {
+        DeleteFile(tempPathW.c_str());
+        throw std::string("Failed writing downloaded .exe.");
+    }
+
+    DeleteFile(finalPathW.c_str());
+    if (!MoveFile(tempPathW.c_str(), finalPathW.c_str()))
+    {
+        DeleteFile(tempPathW.c_str());
+        throw std::string("Could not save .exe in app folder.");
+    }
+
+    return WideToUtf8(finalPathW);
+}
+
 static DWORD WINAPI AsyncWorkerProc(LPVOID param)
 {
     WorkerArgs* args = (WorkerArgs*)param;
@@ -1539,18 +1660,28 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
     res->ok = false;
     res->selectNewest = args->selectNewest;
     res->focusMessageId = args->focusMessageId;
+    res->exeAssetUrl = args->exeAssetUrl;
+    res->exeAssetName = args->exeAssetName;
 
     try
     {
         if (args->op == ASYNC_CHECK_UPDATE)
         {
-            DiscordApi ghApi("https://api.github.com", "");
-            JsonValue rel = ghApi.Get("/repos/gtrxac/Discofi/releases/latest");
+            DiscordApi ghApi(args->proxy, "");
+            JsonValue rel = ghApi.Get(
+                "https://api.github.com/repos/gtrxac/Discofi/releases/latest");
             res->latestTag = JsonString(rel, "tag_name", "");
             res->releaseUrl = JsonString(rel, "html_url",
                 "https://github.com/gtrxac/Discofi/releases");
             if (res->latestTag.empty())
                 throw std::string("No release tag found.");
+            res->exeAssetUrl = ExtractReleaseExeAsset(rel, res->exeAssetName);
+            res->ok = true;
+        }
+        else if (args->op == ASYNC_DOWNLOAD_UPDATE)
+        {
+            res->downloadedPath = DownloadExeToSameFolder(
+                args->proxy, args->exeAssetUrl, args->exeAssetName);
             res->ok = true;
         }
         else
@@ -1750,17 +1881,66 @@ static void HandleAsyncDone(AsyncJobResult* res)
                        ("v" + currentVer == res->latestTag) ||
                        (currentVer == "v" + res->latestTag);
 
-        std::string info = std::string("Current: ") + currentVer +
-                         "\r\nLatest release: " + res->latestTag +
-                         (sameVer ? "\r\nYou are up to date."
-                                  : "\r\nNewer release available.") +
-                         "\r\n" + res->releaseUrl;
-        SetStatus(sameVer ? ("Up to date (" + res->latestTag + ")")
-                          : ("Update: " + res->latestTag));
+        if (sameVer)
+        {
+            std::string info = std::string("Current: ") + currentVer +
+                             "\r\nLatest release: " + res->latestTag +
+                             "\r\nYou are up to date.";
+            SetStatus("Up to date (" + res->latestTag + ")");
+            try
+            {
+                TString wideInfo = Utf8ToWide(info);
+                ShowSystemDialog(wideInfo.c_str(), TEXT("Update Check"),
+                                 MB_OK | MB_ICONINFORMATION);
+            }
+            catch (const std::string&) {}
+            delete res;
+            return;
+        }
+
+        SetStatus("Update: " + res->latestTag);
+        std::string assetName = res->exeAssetName.empty()
+            ? "Discofi.exe" : res->exeAssetName;
+        std::string promptText = std::string("Update available: ") +
+                                 res->latestTag + " (current: " + currentVer +
+                                 ")\r\nDownload " + assetName +
+                                 " to the current app folder?";
+        int answer = IDNO;
         try
         {
-            TString wideInfo = Utf8ToWide(info);
-            ShowSystemDialog(wideInfo.c_str(), TEXT("Update Check"),
+            TString widePrompt = Utf8ToWide(promptText);
+            answer = ShowSystemDialog(widePrompt.c_str(), TEXT("Update Available"),
+                                      MB_YESNO | MB_ICONQUESTION);
+        }
+        catch (const std::string&) {}
+
+        if (answer == IDYES && !res->exeAssetUrl.empty())
+        {
+            std::string dlUrl = res->exeAssetUrl;
+            std::string dlName = assetName;
+            delete res;
+            StartDownloadReleaseExe(dlUrl, dlName);
+            return;
+        }
+        if (answer == IDYES && res->exeAssetUrl.empty())
+        {
+            ShowSystemDialog(
+                TEXT("No .exe asset was found on this GitHub release."),
+                TEXT("Download Update"), MB_OK | MB_ICONINFORMATION);
+        }
+        delete res;
+        return;
+    }
+
+    if (res->op == ASYNC_DOWNLOAD_UPDATE)
+    {
+        SetStatus("Saved: " + res->exeAssetName);
+        std::string msg = "Downloaded to current folder:\r\n" +
+                          res->downloadedPath;
+        try
+        {
+            TString wideMsg = Utf8ToWide(msg);
+            ShowSystemDialog(wideMsg.c_str(), TEXT("Update Downloaded"),
                              MB_OK | MB_ICONINFORMATION);
         }
         catch (const std::string&) {}
@@ -1861,7 +2041,19 @@ static void StartCheckGitHubUpdates()
 {
     WorkerArgs* args = new WorkerArgs();
     args->op = ASYNC_CHECK_UPDATE;
+    args->proxy = ResolveEffectiveProxy();
     LaunchAsync(args, "Checking...");
+}
+
+static void StartDownloadReleaseExe(const std::string& assetUrl,
+                                     const std::string& assetName)
+{
+    WorkerArgs* args = new WorkerArgs();
+    args->op = ASYNC_DOWNLOAD_UPDATE;
+    args->proxy = ResolveEffectiveProxy();
+    args->exeAssetUrl = assetUrl;
+    args->exeAssetName = assetName;
+    LaunchAsync(args, "Downloading...");
 }
 
 static void StartLoadGuilds()
