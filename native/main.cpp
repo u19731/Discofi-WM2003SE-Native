@@ -1239,23 +1239,29 @@ static void RenderWrappedMessages(bool selectNewest)
             size_t len = 1;
             if (hdc != 0)
             {
-                size_t best = 1;
-                while (pos + len <= fullLine.size())
+                try
                 {
-                    std::string sub = fullLine.substr(pos, len);
-                    SIZE sz;
-                    if (GetTextExtentPoint32A(hdc, sub.c_str(), (int)sub.size(), &sz) &&
-                        sz.cx <= innerWidth)
+                    TString wideRem = Utf8ToWide(fullLine.substr(pos));
+                    int fitCount = 0;
+                    if (!wideRem.empty() &&
+                        GetTextExtentExPointW(hdc, wideRem.c_str(),
+                                              (int)wideRem.size(), innerWidth,
+                                              &fitCount, 0, 0))
                     {
-                        best = len;
-                        ++len;
-                    }
-                    else
-                    {
-                        break;
+                        if (fitCount < 1) fitCount = 1;
+                        if ((size_t)fitCount > wideRem.size())
+                            fitCount = (int)wideRem.size();
+                        std::string fittedUtf8 =
+                            WideToUtf8(wideRem.substr(0, (size_t)fitCount));
+                        if (!fittedUtf8.empty())
+                            len = fittedUtf8.size();
                     }
                 }
-                len = best;
+                catch (const std::string&)
+                {
+                    len = (fullLine.size() - pos > 26)
+                        ? 26 : (fullLine.size() - pos);
+                }
             }
             else
             {
