@@ -12,6 +12,10 @@
 type_info::~type_info() {}
 #endif
 
+#ifndef DISCOFI_APP_VERSION_A
+#define DISCOFI_APP_VERSION_A "BETA"
+#endif
+
 #ifndef VK_TSOFT1
 #define VK_TSOFT1 0x70
 #endif
@@ -1651,10 +1655,21 @@ static void ShowPreferences()
 
 static void ShowAbout()
 {
-    ShowSystemDialog(
-        TEXT("Discofi Native\r\nWM2003SE Smartphone\r\nGPRS / TLSP HTTP mode"),
-        TEXT("About Discofi"),
-        MB_OK | MB_ICONINFORMATION);
+    std::string aboutUtf8 = std::string("Discofi Native ") + DISCOFI_APP_VERSION_A +
+                           "\r\nBuilt: " __DATE__ +
+                           "\r\nWM2003SE Smartphone\r\nGPRS / TLSP HTTP mode";
+    try
+    {
+        TString wideAbout = Utf8ToWide(aboutUtf8);
+        ShowSystemDialog(wideAbout.c_str(), TEXT("About Discofi"),
+                         MB_OK | MB_ICONINFORMATION);
+    }
+    catch (const std::string&)
+    {
+        ShowSystemDialog(TEXT("Discofi Native\r\nWM2003SE Smartphone"),
+                         TEXT("About Discofi"),
+                         MB_OK | MB_ICONINFORMATION);
+    }
 }
 
 static void ImportTokenFromFile()
