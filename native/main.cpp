@@ -103,6 +103,19 @@ struct AsyncJobResult
     bool selectNewest;
 };
 
+struct WorkerArgs
+{
+    AsyncOpType op;
+    std::string proxy;
+    std::string token;
+    std::string guildId;
+    std::string channelId;
+    std::string messageId;
+    std::string path;
+    std::string body;
+    bool selectNewest;
+};
+
 enum ControlId
 {
     ID_PROXY_LABEL = 100,
@@ -1274,19 +1287,6 @@ static void RenderWrappedMessages(bool selectNewest)
     }
 }
 
-struct WorkerArgs
-{
-    AsyncOpType op;
-    std::string proxy;
-    std::string token;
-    std::string guildId;
-    std::string channelId;
-    std::string messageId;
-    std::string path;
-    std::string body;
-    bool selectNewest;
-};
-
 static DWORD WINAPI AsyncWorkerProc(LPVOID param)
 {
     WorkerArgs* args = (WorkerArgs*)param;
@@ -1305,7 +1305,8 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
             direct.id = "@me";
             direct.name = "Direct Messages";
             res->guilds.push_back(direct);
-            for (int i = 0; i < list.Count(); ++i)
+            int i = 0;
+            for (i = 0; i < list.Count(); ++i)
             {
                 const JsonValue& item = list.At(i);
                 Guild g;
@@ -1322,7 +1323,8 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                 : api.Get(std::string("/guilds/") + args->guildId + "/channels");
 
             std::vector<std::pair<std::string, std::string> > categories;
-            for (int i = 0; i < list.Count(); ++i)
+            int i = 0;
+            for (i = 0; i < list.Count(); ++i)
             {
                 const JsonValue& item = list.At(i);
                 if (JsonString(item, "type", "") == "4")
@@ -1334,7 +1336,7 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                 }
             }
 
-            for (int i = 0; i < list.Count(); ++i)
+            for (i = 0; i < list.Count(); ++i)
             {
                 const JsonValue& item = list.At(i);
                 Channel ch;
@@ -1351,7 +1353,8 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                 {
                     ch.name = JsonString(item, "name", "channel");
                     std::string parentId = JsonString(item, "parent_id", "");
-                    for (size_t c = 0; c < categories.size(); ++c)
+                    size_t c = 0;
+                    for (c = 0; c < categories.size(); ++c)
                     {
                         if (categories[c].first == parentId)
                         {
@@ -1367,7 +1370,8 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
         else if (args->op == ASYNC_MESSAGES)
         {
             JsonValue list = api.Get(args->path);
-            for (int i = list.Count() - 1; i >= 0; --i)
+            int i = 0;
+            for (i = list.Count() - 1; i >= 0; --i)
             {
                 const JsonValue& item = list.At(i);
                 Message msg;
@@ -1459,7 +1463,8 @@ static void HandleAsyncDone(AsyncJobResult* res)
         UpdatingLists = true;
         Guilds = res->guilds;
         SendMessage(GuildList, CB_RESETCONTENT, 0, 0);
-        for (size_t i = 0; i < Guilds.size(); ++i)
+        size_t i = 0;
+        for (i = 0; i < Guilds.size(); ++i)
             AddComboItem(GuildList, Guilds[i].name);
         if (!Guilds.empty())
             SendMessage(GuildList, CB_SETCURSEL, 0, 0);
@@ -1481,7 +1486,8 @@ static void HandleAsyncDone(AsyncJobResult* res)
         SelectedMessageIdx = -1;
         SendMessage(ChannelList, CB_RESETCONTENT, 0, 0);
         SetWindowText(MessageList, TEXT(""));
-        for (size_t i = 0; i < Channels.size(); ++i)
+        size_t i = 0;
+        for (i = 0; i < Channels.size(); ++i)
         {
             const Channel& ch = Channels[i];
             std::string label = ch.isDm
