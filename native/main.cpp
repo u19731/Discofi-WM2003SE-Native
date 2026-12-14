@@ -2,7 +2,6 @@
 #include <aygshell.h>
 #include <commctrl.h>
 #include <shellapi.h>
-#include <wininet.h>
 #include <tchar.h>
 #include <stdio.h>
 #include <string>
@@ -1613,7 +1612,6 @@ static std::string DownloadExeToSameFolder(const std::string& proxy,
                                           const std::string& assetUrl,
                                           const std::string& assetName)
 {
-    (void)proxy;
     if (assetUrl.empty())
         throw std::string("No .exe download URL found in release.");
 
@@ -1622,57 +1620,26 @@ static std::string DownloadExeToSameFolder(const std::string& proxy,
 
     TString finalPathW = GetAppFolderFile(safeName.c_str());
     TString tempPathW = GetAppFolderFile(tempName.c_str());
-    TString urlW = Utf8ToWide(assetUrl);
 
-    HINTERNET hInet = InternetOpen(TEXT("Discofi"),
-                                   INTERNET_OPEN_TYPE_PRECONFIG,
-                                   0, 0, 0);
-    if (hInet == 0)
-        throw std::string("Could not initialize WinInet.");
-
-    HINTERNET hUrl = InternetOpenUrl(hInet, urlW.c_str(), 0, 0,
-                                     INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE,
-                                     0);
-    if (hUrl == 0)
-    {
-        InternetCloseHandle(hInet);
-        throw std::string("Could not open release .exe URL.");
-    }
+    DiscordApi api(proxy, "");
+    std::string binaryData = api.GetUrlRaw(assetUrl);
+    if (binaryData.empty())
+        throw std::string("Downloaded .exe is empty.");
 
     HANDLE hFile = CreateFile(tempPathW.c_str(), GENERIC_WRITE, 0, 0,
                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
     if (hFile == INVALID_HANDLE_VALUE)
-    {
-        InternetCloseHandle(hUrl);
-        InternetCloseHandle(hInet);
         throw std::string("Could not create temporary .exe file.");
-    }
 
-    BYTE buf[2048];
-    DWORD bytesRead = 0;
-    DWORD bytesWritten = 0;
-    bool writeFailed = false;
-    bool gotAnyData = false;
-
-    while (InternetReadFile(hUrl, buf, sizeof(buf), &bytesRead) && bytesRead > 0)
-    {
-        gotAnyData = true;
-        if (!WriteFile(hFile, buf, bytesRead, &bytesWritten, 0) ||
-            bytesWritten != bytesRead)
-        {
-            writeFailed = true;
-            break;
-        }
-    }
-
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, binaryData.data(), (DWORD)binaryData.size(),
+                        &written, 0);
     CloseHandle(hFile);
-    InternetCloseHandle(hUrl);
-    InternetCloseHandle(hInet);
 
-    if (writeFailed || !gotAnyData)
+    if (!ok || written != (DWORD)binaryData.size())
     {
         DeleteFile(tempPathW.c_str());
-        throw std::string("Failed downloading .exe.");
+        throw std::string("Failed writing downloaded .exe.");
     }
 
     DeleteFile(finalPathW.c_str());
@@ -1701,7 +1668,7 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
         if (args->op == ASYNC_CHECK_UPDATE)
         {
             DiscordApi ghApi(args->proxy, "");
-            JsonValue rel = ghApi.Get(
+            JsonValue rel = ghApi.GetUrl(
                 "https://api.github.com/repos/u19731/Discofi-WM2003SE-Native/releases/latest");
             res->latestTag = JsonString(rel, "tag_name", "");
             res->releaseUrl = JsonString(rel, "html_url",
