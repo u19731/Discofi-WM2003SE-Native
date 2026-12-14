@@ -102,79 +102,53 @@ static std::string DecodeChunked(const std::string& input)
     }
 }
 
-DiscordApi::DiscordApi(const std::string& proxy, const std::string& token)
-    : proxy_(proxy.empty() ? "http://127.0.0.1:80" : proxy),
-      token_(SanitizeTokenHeader(token))
+static void ParseProxyAuthority(const std::string& proxyUrl,
+                              std::string& outHost,
+                              int& outPort)
 {
-    if (proxy_.compare(0, 7, "http://") != 0)
+    if (proxyUrl.compare(0, 7, "http://") != 0)
         throw std::string("The local proxy URL must begin with http://.");
-    if (token_.find('\r') != std::string::npos ||
-        token_.find('\n') != std::string::npos)
-        throw std::string("The token must not contain line breaks.");
-}
 
-JsonValue DiscordApi::Get(const std::string& path)
-{
-    return Request("GET", path, 0);
-}
-
-JsonValue DiscordApi::Post(const std::string& path, const std::string& body)
-{
-    return Request("POST", path, &body);
-}
-
-JsonValue DiscordApi::Patch(const std::string& path, const std::string& body)
-{
-    return Request("PATCH", path, &body);
-}
-
-void DiscordApi::Delete(const std::string& path)
-{
-    Request("DELETE", path, 0);
-}
-
-JsonValue DiscordApi::Request(const char* method, const std::string& requestedPath,
-                              const std::string* jsonBody)
-{
-    std::string authority = proxy_.substr(7);
+    std::string authority = proxyUrl.substr(7);
     size_t slash = authority.find('/');
     if (slash != std::string::npos) authority.resize(slash);
     if (authority.empty()) throw std::string("The proxy URL has no host.");
+
     size_t colon = authority.rfind(':');
-    std::string host = colon == std::string::npos ? authority : authority.substr(0, colon);
-    int port = 80;
+    outHost = colon == std::string::npos ? authority : authority.substr(0, colon);
+    outPort = 80;
     if (colon != std::string::npos)
     {
-        port = atoi(authority.substr(colon + 1).c_str());
-        if (port < 1 || port > 65535)
+        outPort = atoi(authority.substr(colon + 1).c_str());
+        if (outPort < 1 || outPort > 65535)
             throw std::string("The proxy URL has an invalid port.");
     }
-    if (host.empty()) throw std::string("The proxy URL has no host.");
+    if (outHost.empty()) throw std::string("The proxy URL has no host.");
+}
 
-    std::string path = requestedPath;
-    if (path.empty() || path[0] != '/') path.insert(0, "/");
-    if (path.find("/api/v") == std::string::npos)
-        path.insert(0, "/api/v9");
+static std::string ExtractUrlHost(const std::string& fullUrl,
+                                  const std::string& fallbackHost)
+{
+    size_t schemePos = fullUrl.find("://");
+    if (schemePos == std::string::npos) return fallbackHost;
+    size_t hostStart = schemePos + 3;
+    size_t hostEnd = fullUrl.find_first_of("/?#", hostStart);
+    std::string auth = (hostEnd == std::string::npos)
+        ? fullUrl.substr(hostStart)
+        : fullUrl.substr(hostStart, hostEnd - hostStart);
+    if (auth.empty()) return fallbackHost;
+    size_t colon = auth.rfind(':');
+    if (colon != std::string::npos) auth.resize(colon);
+    return auth.empty() ? fallbackHost : auth;
+}
 
-    std::string body = jsonBody == 0 ? "" : *jsonBody;
-    std::string fullUrl = "http://discord.com" + path;
-    std::string request = std::string(method) + " " + fullUrl + " HTTP/1.1\r\n";
-    request += "Host: discord.com\r\n";
-    request += "Accept: application/json\r\n";
-    request += std::string("User-Agent: ") + kBrowserUserAgent + "\r\n";
-    request += "Connection: close\r\n";
-    if (!token_.empty()) request += "Authorization: " + token_ + "\r\n";
-    if (jsonBody != 0)
-    {
-        request += "Content-Type: application/json; charset=utf-8\r\n";
-        char length[32];
-        sprintf(length, "%u", (unsigned int)body.size());
-        request += "Content-Length: ";
-        request += length;
-        request += "\r\n";
-    }
-    request += "\r\n";
-    request += body;
+static std::string ExecuteRawHttpRequest(const std::string& proxyUrl,
+                                         const std::string& rawRequest,
+                                         size_t maxBytes)
+{
+    std::string host;
+    int port = 80;
+    ParseProxyAuthority(proxyUrl, host, port);
 
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 0), &data) != 0)
@@ -237,10 +211,10 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
     if (!failed)
     {
         size_t sent = 0;
-        while (sent < request.size())
+        while (sent < rawRequest.size())
         {
-            int amount = send(socketHandle, request.data() + sent,
-                             (int)(request.size() - sent), 0);
+            int amount = send(socketHandle, rawRequest.data() + sent,
+                             (int)(rawRequest.size() - sent), 0);
             if (amount == SOCKET_ERROR || amount == 0)
             {
                 failed = true;
@@ -264,10 +238,10 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
                 failMessage = "The HTTP response from the proxy was interrupted or timed out.";
                 break;
             }
-            if (response.size() + amount > 1024 * 1024)
+            if (response.size() + (size_t)amount > maxBytes)
             {
                 failed = true;
-                failMessage = "The HTTP response exceeded the 1 MB safety limit.";
+                failMessage = "The HTTP response exceeded the safety limit.";
                 break;
             }
             response.append(buffer, amount);
@@ -305,8 +279,97 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
         {
             if (error.compare(0, 9, "Discord: ") == 0) throw;
         }
-        throw std::string("Discord returned HTTP error ") + statusLine + ".";
+        throw std::string("HTTP error ") + statusLine + ".";
     }
+
+    return responseBody;
+}
+
+DiscordApi::DiscordApi(const std::string& proxy, const std::string& token)
+    : proxy_(proxy.empty() ? "http://127.0.0.1:80" : proxy),
+      token_(SanitizeTokenHeader(token))
+{
+    if (proxy_.compare(0, 7, "http://") != 0)
+        throw std::string("The local proxy URL must begin with http://.");
+    if (token_.find('\r') != std::string::npos ||
+        token_.find('\n') != std::string::npos)
+        throw std::string("The token must not contain line breaks.");
+}
+
+JsonValue DiscordApi::Get(const std::string& path)
+{
+    return Request("GET", path, 0);
+}
+
+JsonValue DiscordApi::Post(const std::string& path, const std::string& body)
+{
+    return Request("POST", path, &body);
+}
+
+JsonValue DiscordApi::Patch(const std::string& path, const std::string& body)
+{
+    return Request("PATCH", path, &body);
+}
+
+void DiscordApi::Delete(const std::string& path)
+{
+    Request("DELETE", path, 0);
+}
+
+JsonValue DiscordApi::GetUrl(const std::string& fullUrl)
+{
+    std::string body = GetUrlRaw(fullUrl);
+    if (body.empty()) return JsonValue();
+    return JsonValue::Parse(body);
+}
+
+std::string DiscordApi::GetUrlRaw(const std::string& fullUrl)
+{
+    if (fullUrl.find('\r') != std::string::npos ||
+        fullUrl.find('\n') != std::string::npos)
+        throw std::string("Invalid target URL.");
+
+    std::string targetHost = ExtractUrlHost(fullUrl, "api.github.com");
+    std::string request = "GET " + fullUrl + " HTTP/1.1\r\n";
+    request += "Host: " + targetHost + "\r\n";
+    request += "Accept: application/octet-stream, application/json, */*\r\n";
+    request += std::string("User-Agent: ") + kBrowserUserAgent + "\r\n";
+    request += "Connection: close\r\n";
+    if (!token_.empty()) request += "Authorization: " + token_ + "\r\n";
+    request += "\r\n";
+
+    return ExecuteRawHttpRequest(proxy_, request, 8 * 1024 * 1024);
+}
+
+JsonValue DiscordApi::Request(const char* method, const std::string& requestedPath,
+                              const std::string* jsonBody)
+{
+    std::string path = requestedPath;
+    if (path.empty() || path[0] != '/') path.insert(0, "/");
+    if (path.find("/api/v") == std::string::npos)
+        path.insert(0, "/api/v9");
+
+    std::string body = jsonBody == 0 ? "" : *jsonBody;
+    std::string fullUrl = "http://discord.com" + path;
+    std::string request = std::string(method) + " " + fullUrl + " HTTP/1.1\r\n";
+    request += "Host: discord.com\r\n";
+    request += "Accept: application/json\r\n";
+    request += std::string("User-Agent: ") + kBrowserUserAgent + "\r\n";
+    request += "Connection: close\r\n";
+    if (!token_.empty()) request += "Authorization: " + token_ + "\r\n";
+    if (jsonBody != 0)
+    {
+        request += "Content-Type: application/json; charset=utf-8\r\n";
+        char length[32];
+        sprintf(length, "%u", (unsigned int)body.size());
+        request += "Content-Length: ";
+        request += length;
+        request += "\r\n";
+    }
+    request += "\r\n";
+    request += body;
+
+    std::string responseBody = ExecuteRawHttpRequest(proxy_, request, 1024 * 1024);
     if (responseBody.empty()) return JsonValue();
     return JsonValue::Parse(responseBody);
 }
