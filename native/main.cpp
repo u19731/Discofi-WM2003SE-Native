@@ -23,9 +23,6 @@ type_info::~type_info() {}
 
 #define DISCOFI_APP_VERSION_A DISCOFI_STR(DISCOFI_VERSION_TOKEN)
 
-#ifndef LBS_OWNERDRAWFIXED
-#define LBS_OWNERDRAWFIXED 0x0010L
-#endif
 #ifndef LBS_NOINTEGRALHEIGHT
 #define LBS_NOINTEGRALHEIGHT 0x0100L
 #endif
@@ -247,7 +244,6 @@ enum ControlId
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
 static const char* DefaultTlspProxy = "http://127.0.0.1:80";
 static const unsigned __int64 PERM_SEND_MESSAGES = 0x0000000000000800ui64;
-static const int MessageRowHeight = 36;
 
 static HINSTANCE AppInstance;
 static HWND MainWindow;
@@ -389,39 +385,11 @@ static COLORREF GetFgColor()
     return GetSysColor(COLOR_WINDOWTEXT);
 }
 
-static COLORREF GetAccentColor(bool selected)
-{
-    if (selected)
-        return RGB(255, 255, 255);
-    if (ThemeMode == THEME_BLACK) return RGB(130, 177, 255);
-    if (ThemeMode == THEME_DARK) return RGB(114, 159, 255);
-    return RGB(0, 88, 180);
-}
-
 static COLORREF EnsureContrastingFg(COLORREF fg, COLORREF bg)
 {
     if (fg == bg)
         return (bg == RGB(0, 0, 0)) ? RGB(255, 255, 255) : RGB(0, 0, 0);
     return fg;
-}
-
-static COLORREF GetReadableListFgColor(bool selected)
-{
-    COLORREF bg = GetBgColor();
-    if (selected)
-        return RGB(255, 255, 255);
-    return EnsureContrastingFg(GetFgColor(), bg);
-}
-
-static COLORREF GetReadableListBgColor(bool selected)
-{
-    if (selected)
-    {
-        if (ThemeMode == THEME_BLACK) return RGB(38, 68, 124);
-        if (ThemeMode == THEME_DARK)  return RGB(55, 85, 145);
-        return GetSysColor(COLOR_HIGHLIGHT);
-    }
-    return GetBgColor();
 }
 
 static COLORREF GetFocusedButtonBgColor()
@@ -790,13 +758,9 @@ static void DrawActionButton(const DRAWITEMSTRUCT* dis)
 
     TString textToDraw;
     if (hasFocus && label[0] != 0)
-    {
         textToDraw = TString(TEXT(">")) + label;
-    }
     else
-    {
         textToDraw = label;
-    }
 
     SetBkMode(dis->hDC, TRANSPARENT);
     SetTextColor(dis->hDC, fg);
@@ -807,7 +771,7 @@ static void DrawActionButton(const DRAWITEMSTRUCT* dis)
             : (UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT)));
 
     RECT rcText = dis->rcItem;
-    InflateRect(&rcText, -2, -1);
+    InflateRect(&rcText, -1, 0);
     DrawText(dis->hDC, textToDraw.c_str(), (int)textToDraw.size(), &rcText,
              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -1078,9 +1042,15 @@ static void UpdateSendControlsForSelectedChannel()
         allowed = Channels[SelectedChannel].canSend;
 
     if (SendButton != 0)
+    {
         SetWindowText(SendButton, allowed ? TEXT("Send") : TEXT("Locked"));
+        InvalidateRect(SendButton, 0, TRUE);
+    }
     if (ReplyButton != 0)
+    {
         SetWindowText(ReplyButton, allowed ? TEXT("Reply") : TEXT("Locked"));
+        InvalidateRect(ReplyButton, 0, TRUE);
+    }
     RefreshActionButtonFocusVisuals();
 }
 
@@ -1245,76 +1215,20 @@ static std::string FormatDisplayBody(const Message& msg)
     return out;
 }
 
-static std::string BuildMessageHeaderLine(const Message& msg)
+static std::string BuildMessageListLine(const Message& msg)
 {
-    std::string header = msg.author;
+    std::string line = msg.author;
     std::string timeStr = FormatSnowflakeTime(msg.id);
     if (!timeStr.empty())
-        header += "  " + timeStr;
+        line += " (" + timeStr + ")";
     if (!msg.replyToId.empty())
     {
-        header += msg.replyAuthor.empty()
-            ? "  [Reply]"
-            : ("  [Reply->" + msg.replyAuthor + "]");
+        line += msg.replyAuthor.empty()
+            ? " [Reply]"
+            : (" [->" + msg.replyAuthor + "]");
     }
-    return header;
-}
-
-static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
-{
-    if (dis == 0 || dis->hDC == 0 || dis->itemID == (UINT)-1 ||
-        dis->itemID >= Messages.size())
-        return;
-
-    const Message& msg = Messages[dis->itemID];
-    bool selected = ((dis->itemState & ODS_SELECTED) != 0) ||
-                    ((int)dis->itemID == SelectedMessageIdx);
-
-    COLORREF bg = GetReadableListBgColor(selected);
-    SetBkMode(dis->hDC, OPAQUE);
-    SetBkColor(dis->hDC, bg);
-
-    HBRUSH hbr = CreateSolidBrush(bg);
-    FillRect(dis->hDC, &dis->rcItem, hbr);
-    DeleteObject(hbr);
-
-    int left = dis->rcItem.left + 3;
-    int right = dis->rcItem.right - 3;
-    int top = dis->rcItem.top + 2;
-    int bottom = dis->rcItem.bottom - 2;
-    if (right <= left + 4 || bottom <= top + 4) return;
-
-    HFONT prevFont = (HFONT)SelectObject(
-        dis->hDC, UiBoldFont ? UiBoldFont : (HFONT)GetStockObject(SYSTEM_FONT));
-
-    std::string header = BuildMessageHeaderLine(msg);
-    SetTextColor(dis->hDC, EnsureContrastingFg(GetAccentColor(selected), bg));
-    RECT hdrRect = {left, top, right, top + 14};
-    if (hdrRect.bottom > bottom) hdrRect.bottom = bottom;
-    try
-    {
-        TString wideHdr = Utf8ToWide(header);
-        DrawText(dis->hDC, wideHdr.c_str(), (int)wideHdr.size(), &hdrRect,
-                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    }
-    catch (const std::string&) {}
-
-    SelectObject(dis->hDC, UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT));
-    SetTextColor(dis->hDC, EnsureContrastingFg(GetReadableListFgColor(selected), bg));
-    RECT bodyRect = {left, top + 14, right, bottom};
-    if (bodyRect.bottom > bodyRect.top)
-    {
-        std::string body = FormatDisplayBody(msg);
-        try
-        {
-            TString wideBody = Utf8ToWide(body);
-            DrawText(dis->hDC, wideBody.c_str(), (int)wideBody.size(), &bodyRect,
-                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
-        }
-        catch (const std::string&) {}
-    }
-
-    SelectObject(dis->hDC, prevFont);
+    line += ": " + FormatDisplayBody(msg);
+    return line;
 }
 
 static std::string ExtractFirstUrlFromText(const std::string& text)
@@ -1647,20 +1561,6 @@ static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
 static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                                          WPARAM wParam, LPARAM lParam)
 {
-    if (hwnd == MessageList && msg == WM_LBUTTONDOWN)
-    {
-        int x = (short)LOWORD(lParam);
-        int y = (short)HIWORD(lParam);
-        LRESULT hit = SendMessage(MessageList, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y));
-        int idx = (int)LOWORD(hit);
-        if (HIWORD(hit) == 0 && idx >= 0 && (size_t)idx < Messages.size())
-        {
-            SelectedMessageIdx = idx;
-            SendMessage(MessageList, LB_SETCURSEL, (WPARAM)idx, 0);
-            InvalidateRect(MessageList, 0, TRUE);
-        }
-    }
-
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
     {
         if (InterceptSoftkey(wParam))
@@ -1707,7 +1607,6 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                     else if (cur > 0) --cur;
                     SelectedMessageIdx = cur;
                     SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
-                    InvalidateRect(MessageList, 0, TRUE);
                 }
                 return 0;
             }
@@ -1721,7 +1620,6 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                     else if (cur + 1 < total) ++cur;
                     SelectedMessageIdx = cur;
                     SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
-                    InvalidateRect(MessageList, 0, TRUE);
                 }
                 return 0;
             }
@@ -2531,7 +2429,6 @@ static void PopulateMessageList(bool selectNewest,
     }
 
     LastSeenMessageId = Messages.back().id;
-    SendMessage(MessageList, LB_SETITEMHEIGHT, 0, MAKELPARAM(MessageRowHeight, 0));
 
     if (selectNewest || SelectedMessageIdx < 0 ||
         (size_t)SelectedMessageIdx >= Messages.size())
@@ -2541,7 +2438,18 @@ static void PopulateMessageList(bool selectNewest,
 
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
-        SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)TEXT(""));
+    {
+        std::string line = BuildMessageListLine(Messages[idx]);
+        try
+        {
+            TString wideLine = Utf8ToWide(line);
+            SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)wideLine.c_str());
+        }
+        catch (const std::string&)
+        {
+            SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)TEXT("(message)"));
+        }
+    }
 
     if (!focusMessageId.empty())
     {
@@ -2558,7 +2466,7 @@ static void PopulateMessageList(bool selectNewest,
         SendMessage(MessageList, LB_SETCURSEL, (WPARAM)target, 0);
         if (selectNewest)
         {
-            int topIdx = count - 3;
+            int topIdx = count - 4;
             if (topIdx < 0) topIdx = 0;
             SendMessage(MessageList, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
         }
@@ -3319,12 +3227,10 @@ static void ShowPreferences()
     AutoSendTyping = (res == IDYES);
 
     res = ShowSystemDialog(
-        TEXT("Messages to load per page:\r\nYes = 20, No = 8, Cancel = 12"),
+        TEXT("Messages to load per page:\r\nYes = 20, No = 12"),
         TEXT("Message Count"),
-        MB_YESNOCANCEL | MB_ICONQUESTION);
-    if (res == IDYES) MessageLoadCount = 20;
-    else if (res == IDNO) MessageLoadCount = 8;
-    else MessageLoadCount = 12;
+        MB_YESNO | MB_ICONQUESTION);
+    MessageLoadCount = (res == IDYES) ? 20 : 12;
 
     PersistCurrentSettings();
 
@@ -3669,7 +3575,7 @@ static void Layout(HWND window)
     int comboH = 18;
     int dropH = 110;
     int statusH = 14;
-    int btnH = 18;
+    int btnH = 20;
     int editH = 18;
     int gap = 2;
 
@@ -3743,7 +3649,7 @@ static void CreateControls(HWND window)
     OlderButton = AddControl(TEXT("BUTTON"), TEXT("Older"),
                            BS_PUSHBUTTON | WS_TABSTOP, ID_OLDER, window);
     MessageList = AddControl(TEXT("LISTBOX"), TEXT(""),
-                           LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT |
+                           LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
                            WS_VSCROLL | WS_BORDER | WS_TABSTOP, ID_MESSAGES, window);
     MessageEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER |
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
@@ -3828,22 +3734,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         HandleAsyncDone((AsyncJobResult*)lParam);
         return 0;
 
-    case WM_MEASUREITEM:
-        if (wParam == ID_MESSAGES)
-        {
-            MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
-            if (mis != 0)
-                mis->itemHeight = MessageRowHeight;
-            return TRUE;
-        }
-        break;
-
     case WM_DRAWITEM:
-        if (wParam == ID_MESSAGES)
-        {
-            DrawFormattedMessageItem((const DRAWITEMSTRUCT*)lParam);
-            return TRUE;
-        }
         if (wParam == ID_IMPORT_TOKEN || wParam == ID_LOGIN ||
             wParam == ID_SEND || wParam == ID_REPLY ||
             wParam == ID_EDIT || wParam == ID_DELETE)
@@ -3940,10 +3831,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             {
                 int sel = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
                 if (sel >= 0 && (size_t)sel < Messages.size())
-                {
                     SelectedMessageIdx = sel;
-                    InvalidateRect(MessageList, 0, TRUE);
-                }
                 return 0;
             }
         }
