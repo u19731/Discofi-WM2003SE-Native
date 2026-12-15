@@ -90,6 +90,8 @@ static void ApplySettingLine(const std::string& line, AppSettings& s)
     else if (key == "sendReplyPing") s.sendReplyPing = ParseBool01(val, s.sendReplyPing);
     else if (key == "useMarkdown") s.useMarkdown = ParseBool01(val, s.useMarkdown);
     else if (key == "messageLoadCount") s.messageLoadCount = atoi(val.c_str());
+    else if (key == "checkUpdateBeforeLogin")
+        s.checkUpdateBeforeLogin = ParseBool01(val, s.checkUpdateBeforeLogin);
 }
 
 namespace Storage
@@ -114,6 +116,7 @@ namespace Storage
         s.sendReplyPing = true;
         s.useMarkdown = true;
         s.messageLoadCount = 12;
+        s.checkUpdateBeforeLogin = false;
 
         std::string raw = ReadSettingFile("settings.cfg");
         size_t start = 0;
@@ -126,33 +129,34 @@ namespace Storage
         }
 
         if (s.themeMode < 0 || s.themeMode > 2) s.themeMode = 1;
-        if (s.messageLoadCount < 1 || s.messageLoadCount > 25) s.messageLoadCount = 12;
+        if (s.messageLoadCount != 12 && s.messageLoadCount != 20)
+            s.messageLoadCount = 12;
         return s;
     }
 
     void SaveSettings(const AppSettings& value)
     {
-        int clampedCount = value.messageLoadCount;
-        if (clampedCount < 1) clampedCount = 1;
-        if (clampedCount > 25) clampedCount = 25;
+        int normalizedCount = (value.messageLoadCount == 20) ? 20 : 12;
 
         int clampedTheme = value.themeMode;
         if (clampedTheme < 0 || clampedTheme > 2) clampedTheme = 1;
 
-        char buf[256];
+        char buf[320];
         sprintf(buf,
                 "themeMode=%d\n"
                 "use12hTime=%d\n"
                 "autoSendTyping=%d\n"
                 "sendReplyPing=%d\n"
                 "useMarkdown=%d\n"
-                "messageLoadCount=%d\n",
+                "messageLoadCount=%d\n"
+                "checkUpdateBeforeLogin=%d\n",
                 clampedTheme,
                 value.use12hTime ? 1 : 0,
                 value.autoSendTyping ? 1 : 0,
                 value.sendReplyPing ? 1 : 0,
                 value.useMarkdown ? 1 : 0,
-                clampedCount);
+                normalizedCount,
+                value.checkUpdateBeforeLogin ? 1 : 0);
 
         WriteSettingFile("settings.cfg", std::string(buf));
     }
