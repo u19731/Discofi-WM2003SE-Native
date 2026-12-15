@@ -379,26 +379,6 @@ static COLORREF GetFgColor()
     return GetSysColor(COLOR_WINDOWTEXT);
 }
 
-static COLORREF GetMutedColor()
-{
-    if (ThemeMode == THEME_BLACK) return RGB(175, 175, 175);
-    if (ThemeMode == THEME_DARK) return RGB(148, 155, 164);
-    return GetSysColor(COLOR_GRAYTEXT);
-}
-
-static COLORREF GetLinkColor()
-{
-    if (ThemeMode == THEME_SYSTEM) return GetSysColor(COLOR_HOTLIGHT);
-    return RGB(88, 166, 255);
-}
-
-static COLORREF GetMonoBgColor()
-{
-    if (ThemeMode == THEME_BLACK) return RGB(32, 34, 38);
-    if (ThemeMode == THEME_DARK) return RGB(56, 58, 64);
-    return RGB(224, 224, 224);
-}
-
 static void RecreateSystemBrushes()
 {
     if (WindowBrush != 0) { DeleteObject(WindowBrush); WindowBrush = 0; }
@@ -666,6 +646,55 @@ static bool EndsWithIgnoreCase(const std::string& s, const std::string& suffix)
     std::string a = ToLowerAscii(s.substr(s.size() - suffix.size()));
     std::string b = ToLowerAscii(suffix);
     return a == b;
+}
+
+static std::string FormatByteSize(const std::string& rawSize)
+{
+    if (rawSize.empty()) return "";
+    unsigned __int64 bytes = ParseUint64Dec(rawSize);
+    if (bytes == 0 && rawSize != "0") return rawSize;
+
+    char buf[48];
+    if (bytes >= 1048576ui64)
+    {
+        unsigned __int64 whole = bytes / 1048576ui64;
+        unsigned __int64 tenths = ((bytes % 1048576ui64) * 10ui64) / 1048576ui64;
+        sprintf(buf, "%u.%u MB (%s B)",
+                (unsigned int)whole, (unsigned int)tenths, rawSize.c_str());
+    }
+    else if (bytes >= 1024ui64)
+    {
+        unsigned __int64 kb = bytes / 1024ui64;
+        sprintf(buf, "%u KB (%s B)", (unsigned int)kb, rawSize.c_str());
+    }
+    else
+    {
+        sprintf(buf, "%s B", rawSize.c_str());
+    }
+    return std::string(buf);
+}
+
+static const char* ClassifyAttachmentType(const std::string& filename)
+{
+    if (EndsWithIgnoreCase(filename, ".png") ||
+        EndsWithIgnoreCase(filename, ".jpg") ||
+        EndsWithIgnoreCase(filename, ".jpeg") ||
+        EndsWithIgnoreCase(filename, ".gif") ||
+        EndsWithIgnoreCase(filename, ".webp") ||
+        EndsWithIgnoreCase(filename, ".bmp"))
+    {
+        return "[Image]";
+    }
+    if (EndsWithIgnoreCase(filename, ".mp4") ||
+        EndsWithIgnoreCase(filename, ".mov") ||
+        EndsWithIgnoreCase(filename, ".webm") ||
+        EndsWithIgnoreCase(filename, ".mp3") ||
+        EndsWithIgnoreCase(filename, ".ogg") ||
+        EndsWithIgnoreCase(filename, ".wav"))
+    {
+        return "[Media]";
+    }
+    return "[File]";
 }
 
 static std::string SanitizeExeFilename(const std::string& rawName)
@@ -1964,22 +1993,47 @@ static void ShowSelectedMessageAttachments()
     for (i = 0; i < m.attachments.size(); ++i)
     {
         const AttachmentInfo& att = m.attachments[i];
-        char idxBuf[16];
-        sprintf(idxBuf, "%u. ", (unsigned int)(i + 1));
-        summary += idxBuf;
-        summary += att.filename.empty() ? "file" : att.filename;
-        if (!att.sizeStr.empty())
-            summary += " (" + att.sizeStr + " B)";
+        std::string fname = att.filename.empty() ? "file" : att.filename;
+        char idxBuf[32];
+        sprintf(idxBuf, "%u. %s ",
+                (unsigned int)(i + 1), ClassifyAttachmentType(fname));
+        summary += idxBuf + fname;
+
+        std::string sizeFormatted = FormatByteSize(att.sizeStr);
+        if (!sizeFormatted.empty())
+            summary += "\r\nSize: " + sizeFormatted;
         if (!att.url.empty())
-            summary += "\r\n" + att.url;
+            summary += "\r\nURL: " + att.url;
         summary += "\r\n\r\n";
+    }
+
+    std::string firstUrl;
+    for (i = 0; i < m.attachments.size(); ++i)
+    {
+        if (!m.attachments[i].url.empty())
+        {
+            firstUrl = m.attachments[i].url;
+            break;
+        }
     }
 
     try
     {
-        TString wideSummary = Utf8ToWide(summary);
-        ShowSystemDialog(wideSummary.c_str(), TEXT("Attachments"),
-                         MB_OK | MB_ICONINFORMATION);
+        if (!firstUrl.empty())
+        {
+            summary += "Copy first attachment URL into message box?";
+            TString widePrompt = Utf8ToWide(summary);
+            int choice = ShowSystemDialog(widePrompt.c_str(), TEXT("Attachments"),
+                                          MB_YESNO | MB_ICONINFORMATION);
+            if (choice == IDYES)
+                InsertTextAtMessageCaret(firstUrl);
+        }
+        else
+        {
+            TString wideSummary = Utf8ToWide(summary);
+            ShowSystemDialog(wideSummary.c_str(), TEXT("Attachments"),
+                             MB_OK | MB_ICONINFORMATION);
+        }
     }
     catch (const std::string&)
     {
