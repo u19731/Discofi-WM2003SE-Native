@@ -897,6 +897,125 @@ static void DrawActionButton(const DRAWITEMSTRUCT* dis)
     SelectObject(dis->hDC, prevFont);
 }
 
+static int GetMessageListAvailWidth(HWND listHwnd)
+{
+    int availW = 160;
+    if (listHwnd != 0 && IsWindow(listHwnd))
+    {
+        RECT rcClient;
+        GetClientRect(listHwnd, &rcClient);
+        int w = (rcClient.right - rcClient.left) -
+                GetSystemMetrics(SM_CXVSCROLL) - 8;
+        if (w >= 40) availW = w;
+    }
+    return availW;
+}
+
+static TString WrapTextToWidth(HWND listHwnd, HFONT font,
+                               const TString& input, int availW)
+{
+    if (input.empty() || availW <= 16) return input;
+
+    HDC hdc = listHwnd ? GetDC(listHwnd) : GetDC(0);
+    if (hdc == 0) return input;
+    HFONT oldFont = font ? (HFONT)SelectObject(hdc, font) : 0;
+
+    TString result;
+    size_t pos = 0;
+    size_t len = input.size();
+
+    while (pos < len)
+    {
+        size_t nl = input.find(TEXT('\n'), pos);
+        size_t segEnd = (nl == TString::npos) ? len : nl;
+        size_t cur = pos;
+
+        if (cur == segEnd)
+        {
+            if (!result.empty()) result += TEXT('\n');
+        }
+
+        while (cur < segEnd)
+        {
+            while (cur < segEnd && input[cur] == TEXT(' ') && cur > pos)
+                ++cur;
+            if (cur >= segEnd) break;
+
+            int fitCount = 0;
+            SIZE sz;
+            sz.cx = 0;
+            sz.cy = 0;
+            int rem = (int)(segEnd - cur);
+            if (!GetTextExtentExPoint(hdc, input.c_str() + cur, rem,
+                                      availW, &fitCount, 0, &sz))
+            {
+                fitCount = 1;
+                while (fitCount < rem)
+                {
+                    GetTextExtentPoint32(hdc, input.c_str() + cur,
+                                         fitCount + 1, &sz);
+                    if (sz.cx > availW) break;
+                    ++fitCount;
+                }
+            }
+            if (fitCount < 1) fitCount = 1;
+            if (fitCount > rem) fitCount = rem;
+
+            size_t breakEnd = cur + (size_t)fitCount;
+            if (breakEnd < segEnd)
+            {
+                size_t sp = breakEnd;
+                while (sp > cur && input[sp - 1] != TEXT(' '))
+                    --sp;
+                if (sp > cur)
+                    breakEnd = sp;
+            }
+
+            size_t trimEnd = breakEnd;
+            while (trimEnd > cur && input[trimEnd - 1] == TEXT(' '))
+                --trimEnd;
+
+            if (!result.empty())
+                result += TEXT('\n');
+            result.append(input, cur, trimEnd - cur);
+            cur = breakEnd;
+        }
+
+        if (nl == TString::npos) break;
+        pos = nl + 1;
+    }
+
+    if (oldFont) SelectObject(hdc, oldFont);
+    ReleaseDC(listHwnd ? listHwnd : 0, hdc);
+    return result;
+}
+
+static int CountTextLines(const TString& text)
+{
+    if (text.empty()) return 1;
+    int lines = 1;
+    size_t i = 0;
+    for (i = 0; i < text.size(); ++i)
+    {
+        if (text[i] == TEXT('\n'))
+            ++lines;
+    }
+    return lines;
+}
+
+static int MeasureFontLineHeight(HDC hdc, HFONT font)
+{
+    if (hdc == 0) return 15;
+    HFONT oldFont = font ? (HFONT)SelectObject(hdc, font) : 0;
+    TEXTMETRIC tm;
+    ZeroMemory(&tm, sizeof(tm));
+    int lh = 15;
+    if (GetTextMetrics(hdc, &tm))
+        lh = tm.tmHeight + tm.tmExternalLeading;
+    if (oldFont) SelectObject(hdc, oldFont);
+    return (lh < 13) ? 13 : lh;
+}
+
 static int MeasureSegmentHeight(HDC hdc, HFONT font, const TCHAR* text,
                                 int len, int availW)
 {
@@ -921,33 +1040,38 @@ static int ComputeWrappedMessageHeight(HWND listHwnd, int itemIndex)
         (size_t)itemIndex >= WrappedMessageLines.size())
         return baseHeight;
 
-    RECT rcClient;
-    GetClientRect(listHwnd, &rcClient);
-    int availW = (rcClient.right - rcClient.left) - GetSystemMetrics(SM_CXVSCROLL) - 8;
-    if (availW < 40) availW = 80;
-
+    int availW = GetMessageListAvailWidth(listHwnd);
     HDC hdc = GetDC(listHwnd);
     HFONT bodyFont = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
     HFONT headerFont = UiBoldFont ? UiBoldFont : bodyFont;
 
     const TString& line = WrappedMessageLines[itemIndex];
     int totalH = 0;
-    size_t nlPos = line.find(TEXT('\n'));
-    if (nlPos != TString::npos && IsWm5OrLater())
+    if (IsWm5OrLater())
     {
-        totalH += MeasureSegmentHeight(hdc, headerFont, line.c_str(),
-                                       (int)nlPos, availW);
-        int bodyStart = (int)nlPos + 1;
-        int bodyLen = (int)line.size() - bodyStart;
-        if (bodyLen > 0)
-            totalH += MeasureSegmentHeight(hdc, bodyFont,
-                                           line.c_str() + bodyStart,
-                                           bodyLen, availW);
+        size_t nlPos = line.find(TEXT('\n'));
+        if (nlPos != TString::npos)
+        {
+            totalH += MeasureSegmentHeight(hdc, headerFont, line.c_str(),
+                                           (int)nlPos, availW);
+            int bodyStart = (int)nlPos + 1;
+            int bodyLen = (int)line.size() - bodyStart;
+            if (bodyLen > 0)
+                totalH += MeasureSegmentHeight(hdc, bodyFont,
+                                               line.c_str() + bodyStart,
+                                               bodyLen, availW);
+        }
+        else
+        {
+            totalH = MeasureSegmentHeight(hdc, bodyFont, line.c_str(),
+                                          (int)line.size(), availW);
+        }
     }
     else
     {
-        totalH = MeasureSegmentHeight(hdc, bodyFont, line.c_str(),
-                                      (int)line.size(), availW);
+        int lineCount = CountTextLines(line);
+        int lineH = MeasureFontLineHeight(hdc, bodyFont);
+        totalH = lineCount * lineH;
     }
 
     if (hdc) ReleaseDC(listHwnd, hdc);
@@ -961,11 +1085,24 @@ static int ComputeWrappedMessageHeight(HWND listHwnd, int itemIndex)
 static void RefreshWrappedMessageHeights()
 {
     if (MessageList == 0 || !IsWindow(MessageList)) return;
+    bool wm5Plus = IsWm5OrLater();
+    int availW = GetMessageListAvailWidth(MessageList);
+    HFONT bodyFont = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
+
     int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
     for (int i = 0; i < count; ++i)
     {
         int dataIdx = (int)SendMessage(MessageList, LB_GETITEMDATA, (WPARAM)i, 0);
         int targetIdx = (dataIdx >= 0) ? dataIdx : i;
+        if (!wm5Plus && targetIdx >= 0 && (size_t)targetIdx < Messages.size())
+        {
+            std::string rawLine = BuildMessageListLine(Messages[targetIdx]);
+            TString wideLine;
+            try { wideLine = Utf8ToWide(rawLine); }
+            catch (const std::string&) { wideLine = TEXT("(message)"); }
+            WrappedMessageLines[targetIdx] =
+                WrapTextToWidth(MessageList, bodyFont, wideLine, availW);
+        }
         int h = ComputeWrappedMessageHeight(MessageList, targetIdx);
         SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)i, (LPARAM)h);
     }
@@ -1004,42 +1141,50 @@ static void DrawWrappedMessageItem(const DRAWITEMSTRUCT* dis)
     rcText.bottom -= 1;
 
     const TString& line = WrappedMessageLines[idx];
-    size_t nlPos = line.find(TEXT('\n'));
-    if (nlPos != TString::npos && IsWm5OrLater())
+    if (IsWm5OrLater())
     {
-        int availW = rcText.right - rcText.left;
-        if (availW < 20) availW = 20;
-
-        SelectObject(dis->hDC, headerFont);
-        COLORREF headerColor = selected
-            ? RGB(255, 255, 255)
-            : ((ThemeMode == THEME_BLACK) ? RGB(130, 185, 255)
-                : (ThemeMode == THEME_DARK) ? RGB(145, 190, 255)
-                : GetSysColor(COLOR_HIGHLIGHT));
-        SetTextColor(dis->hDC, headerColor);
-
-        RECT rcHeader = rcText;
-        DrawText(dis->hDC, line.c_str(), (int)nlPos, &rcHeader,
-                 DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-        int headerH = MeasureSegmentHeight(dis->hDC, headerFont, line.c_str(),
-                                           (int)nlPos, availW);
-
-        SelectObject(dis->hDC, bodyFont);
-        SetTextColor(dis->hDC, fg);
-        RECT rcBody = rcText;
-        rcBody.top += headerH;
-        int bodyStart = (int)nlPos + 1;
-        int bodyLen = (int)line.size() - bodyStart;
-        if (bodyLen > 0)
+        size_t nlPos = line.find(TEXT('\n'));
+        if (nlPos != TString::npos)
         {
-            DrawText(dis->hDC, line.c_str() + bodyStart, bodyLen, &rcBody,
+            int availW = rcText.right - rcText.left;
+            if (availW < 20) availW = 20;
+
+            SelectObject(dis->hDC, headerFont);
+            COLORREF headerColor = selected
+                ? RGB(255, 255, 255)
+                : ((ThemeMode == THEME_BLACK) ? RGB(130, 185, 255)
+                    : (ThemeMode == THEME_DARK) ? RGB(145, 190, 255)
+                    : GetSysColor(COLOR_HIGHLIGHT));
+            SetTextColor(dis->hDC, headerColor);
+
+            RECT rcHeader = rcText;
+            DrawText(dis->hDC, line.c_str(), (int)nlPos, &rcHeader,
+                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            int headerH = MeasureSegmentHeight(dis->hDC, headerFont, line.c_str(),
+                                               (int)nlPos, availW);
+
+            SelectObject(dis->hDC, bodyFont);
+            SetTextColor(dis->hDC, fg);
+            RECT rcBody = rcText;
+            rcBody.top += headerH;
+            int bodyStart = (int)nlPos + 1;
+            int bodyLen = (int)line.size() - bodyStart;
+            if (bodyLen > 0)
+            {
+                DrawText(dis->hDC, line.c_str() + bodyStart, bodyLen, &rcBody,
+                         DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            }
+        }
+        else if (!line.empty())
+        {
+            DrawText(dis->hDC, line.c_str(), (int)line.size(), &rcText,
                      DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
         }
     }
     else if (!line.empty())
     {
         DrawText(dis->hDC, line.c_str(), (int)line.size(), &rcText,
-                 DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+                 DT_LEFT | DT_TOP | DT_NOPREFIX);
     }
 
     if (!selected)
@@ -2752,6 +2897,8 @@ static void PopulateMessageList(bool selectNewest,
     }
 
     bool wm5Plus = IsWm5OrLater();
+    int availW = GetMessageListAvailWidth(MessageList);
+    HFONT bodyFont = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
 
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
@@ -2760,28 +2907,18 @@ static void PopulateMessageList(bool selectNewest,
         TString wideLine;
         try { wideLine = Utf8ToWide(line); }
         catch (const std::string&) { wideLine = TEXT("(message)"); }
+
+        if (!wm5Plus)
+            wideLine = WrapTextToWidth(MessageList, bodyFont, wideLine, availW);
+
         WrappedMessageLines.push_back(wideLine);
 
-        if (wm5Plus)
+        int itemPos = (int)SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)idx);
+        if (itemPos >= 0)
         {
-            int itemPos = (int)SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)idx);
-            if (itemPos >= 0)
-            {
-                SendMessage(MessageList, LB_SETITEMDATA, (WPARAM)itemPos, (LPARAM)idx);
-                int h = ComputeWrappedMessageHeight(MessageList, (int)idx);
-                SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)itemPos, (LPARAM)h);
-            }
-        }
-        else
-        {
-            int itemPos = (int)SendMessage(MessageList, LB_ADDSTRING, 0,
-                                           (LPARAM)wideLine.c_str());
-            if (itemPos >= 0)
-            {
-                SendMessage(MessageList, LB_SETITEMDATA, (WPARAM)itemPos, (LPARAM)idx);
-                int h = ComputeWrappedMessageHeight(MessageList, (int)idx);
-                SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)itemPos, (LPARAM)h);
-            }
+            SendMessage(MessageList, LB_SETITEMDATA, (WPARAM)itemPos, (LPARAM)idx);
+            int h = ComputeWrappedMessageHeight(MessageList, (int)idx);
+            SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)itemPos, (LPARAM)h);
         }
     }
 
