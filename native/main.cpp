@@ -3398,7 +3398,15 @@ static void ShowPreferences()
         TEXT("Preferences"),
         MB_YESNO | MB_ICONQUESTION);
     AutoSendTyping = (res == IDYES);
-
+    
+    res = ShowSystemDialog(
+        TEXT("Messages to load per page:\r\nYes = 20, No = 8, Cancel = 12"),
+        TEXT("Message Count"),
+        MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (res == IDYES) MessageLoadCount = 20;
+    else if (res == IDNO) MessageLoadCount = 8;
+    else MessageLoadCount = 12;
+    
     PersistCurrentSettings();
 
     const char* tLabel = (ThemeMode == THEME_BLACK) ? "Blk" :
