@@ -1926,6 +1926,8 @@ static void SetMenuBarButtonLabel(HWND menuBar, int index, int cmdId,
 {
     if (menuBar == 0) return;
 
+    SendMessage(menuBar, TB_SETMAXTEXTROWS, 1, 0);
+
     TBBUTTON tb;
     ZeroMemory(&tb, sizeof(tb));
     tb.iBitmap = I_IMAGENONE;
@@ -1989,6 +1991,8 @@ static void UpdateSoftkeys()
 {
     if (MenuBarHwnd != 0)
     {
+        SendMessage(MenuBarHwnd, TB_SETMAXTEXTROWS, 1, 0);
+
         TBBUTTONINFO tbi;
         ZeroMemory(&tbi, sizeof(tbi));
         tbi.cbSize = sizeof(tbi);
