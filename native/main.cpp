@@ -2839,8 +2839,21 @@ static void HandleAsyncDone(AsyncJobResult* res)
 
     if (!res->ok)
     {
+        AsyncOpType failedOp = res->op;
         RefreshAfterWrite = false;
-        SetStatus(res->error.empty() ? "Error" : res->error);
+        std::string errMsg = res->error.empty() ? "Error" : res->error;
+        SetStatus(errMsg);
+        if (failedOp == ASYNC_EDIT || failedOp == ASYNC_DELETE)
+        {
+            try
+            {
+                TString wideErr = Utf8ToWide(errMsg);
+                ShowSystemDialog(wideErr.c_str(),
+                                 (failedOp == ASYNC_EDIT) ? TEXT("Edit Failed") : TEXT("Delete Failed"),
+                                 MB_OK | MB_ICONERROR);
+            }
+            catch (const std::string&) {}
+        }
         delete res;
         return;
     }
@@ -3444,15 +3457,46 @@ static void StartEditMessage()
         if (!CanSendInCurrentChannel(&blockReason))
         {
             SetStatus("Locked: " + blockReason);
+            ShowSystemDialog(TEXT("Cannot edit in a locked/read-only channel."),
+                             TEXT("Edit Message"), MB_OK | MB_ICONEXCLAMATION);
             return;
         }
         if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
-            throw std::string("Select a message to edit.");
-        if (!CurrentUserId.empty() &&
-            Messages[SelectedMessageIdx].authorId != CurrentUserId)
-            throw std::string("You can only edit your own messages.");
+        {
+            SetStatus("Select a message first.");
+            ShowSystemDialog(TEXT("Select a message in the list first."),
+                             TEXT("Edit Message"), MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        const Message& target = Messages[SelectedMessageIdx];
+        if (!CurrentUserId.empty() && !target.authorId.empty() &&
+            target.authorId != CurrentUserId)
+        {
+            SetStatus("Not your message.");
+            ShowSystemDialog(TEXT("You can only edit your own messages."),
+                             TEXT("Edit Message"), MB_OK | MB_ICONEXCLAMATION);
+            return;
+        }
+
         std::string content = ReadControlUtf8(MessageEdit);
-        if (content.empty()) throw std::string("Enter replacement text.");
+        if (content.empty())
+        {
+            if (!target.content.empty())
+            {
+                TString wideOrig = Utf8ToWide(target.content);
+                SetWindowText(MessageEdit, wideOrig.c_str());
+                SetFocus(MessageEdit);
+                int len = (int)wideOrig.size();
+                SendMessage(MessageEdit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+                SetStatus("Loaded text - edit & press Edit");
+            }
+            else
+            {
+                SetStatus("Message has no text.");
+            }
+            return;
+        }
+
         std::string body = "{\"content\":" + JsonValue::StringifyString(content) + "}";
 
         RefreshAfterWrite = true;
@@ -3461,11 +3505,16 @@ static void StartEditMessage()
         args->proxy = CurrentProxy;
         args->token = CurrentToken;
         args->channelId = Channels[SelectedChannel].id;
-        args->messageId = Messages[SelectedMessageIdx].id;
+        args->messageId = target.id;
         args->body = body;
         LaunchAsync(args, "Editing...");
     }
-    catch (const std::string& error) { SetStatus(error); }
+    catch (const std::string& error)
+    {
+        SetStatus(error);
+        try { ShowSystemDialog(Utf8ToWide(error).c_str(), TEXT("Edit Error"), MB_OK | MB_ICONERROR); }
+        catch (const std::string&) {}
+    }
 }
 
 static void StartDeleteMessage()
@@ -3474,10 +3523,21 @@ static void StartDeleteMessage()
     {
         if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size() ||
             SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
-            throw std::string("Select a message to delete.");
-        if (!CurrentUserId.empty() &&
-            Messages[SelectedMessageIdx].authorId != CurrentUserId)
-            throw std::string("You can only delete your own messages.");
+        {
+            SetStatus("Select a message first.");
+            ShowSystemDialog(TEXT("Select a message in the list first."),
+                             TEXT("Delete Message"), MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        const Message& target = Messages[SelectedMessageIdx];
+        if (!CurrentUserId.empty() && !target.authorId.empty() &&
+            target.authorId != CurrentUserId)
+        {
+            SetStatus("Not your message.");
+            ShowSystemDialog(TEXT("You can only delete your own messages."),
+                             TEXT("Delete Message"), MB_OK | MB_ICONEXCLAMATION);
+            return;
+        }
         if (ShowSystemDialog(TEXT("Delete selected message?"),
                              TEXT("Discofi"), MB_YESNO | MB_ICONQUESTION) != IDYES)
             return;
@@ -3488,10 +3548,15 @@ static void StartDeleteMessage()
         args->proxy = CurrentProxy;
         args->token = CurrentToken;
         args->channelId = Channels[SelectedChannel].id;
-        args->messageId = Messages[SelectedMessageIdx].id;
+        args->messageId = target.id;
         LaunchAsync(args, "Deleting...");
     }
-    catch (const std::string& error) { SetStatus(error); }
+    catch (const std::string& error)
+    {
+        SetStatus(error);
+        try { ShowSystemDialog(Utf8ToWide(error).c_str(), TEXT("Delete Error"), MB_OK | MB_ICONERROR); }
+        catch (const std::string&) {}
+    }
 }
 
 static void Logout()
