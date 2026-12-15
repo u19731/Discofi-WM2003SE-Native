@@ -48,7 +48,9 @@ The `Build native Windows Mobile app` workflow installs the Smartphone SDK, veri
 6. Choose **Build > Rebuild All**. The project compiles native C++ source and links the Windows CE system and Winsock libraries; it has no CF references.
 7. The ARM executable is written to:
 
+```text
    ARMV4Rel\Discofi.exe
+```
 
 8. Copy `Discofi.exe` to the phone using ActiveSync or a storage card. Copy it to a writable folder: the application saves `token.txt`, `proxy.txt`, and settings beside the executable.
 
@@ -79,5 +81,7 @@ Discord user tokens grant account access. This client stores the token in `token
 
 The `.NET CF` project remains in the separate [managed version](https://github.com/u19731/Discofi-WM2003SE). Host-side JSON tests can be run on a modern host with:
 
+```sh
 g++ -std=c++98 -Wall -Wextra -pedantic native/Json.cpp native/tests/json_tests.cpp -o json_tests
 ./json_tests
+```
