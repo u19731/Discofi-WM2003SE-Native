@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string>
 #include <vector>
+#include <utility>
 
 #if defined(_WIN32_WCE)
 #include <typeinfo>
@@ -69,6 +70,13 @@ type_info::~type_info() {}
 
 typedef std::basic_string<TCHAR> TString;
 
+enum ThemeModeId
+{
+    THEME_SYSTEM = 0,
+    THEME_DARK = 1,
+    THEME_BLACK = 2
+};
+
 struct Guild
 {
     std::string id;
@@ -92,14 +100,33 @@ struct AttachmentInfo
     std::string sizeStr;
 };
 
+struct MentionEntry
+{
+    std::string id;
+    std::string displayName;
+};
+
 struct Message
 {
     std::string id;
+    std::string authorId;
     std::string author;
     std::string content;
     std::string replyToId;
     std::string replyAuthor;
+    bool edited;
     std::vector<AttachmentInfo> attachments;
+    std::vector<MentionEntry> mentions;
+};
+
+struct FormattedRun
+{
+    std::string text;
+    bool bold;
+    bool italic;
+    bool monospace;
+    bool link;
+    bool subtext;
 };
 
 enum AsyncOpType
@@ -112,7 +139,8 @@ enum AsyncOpType
     ASYNC_EDIT,
     ASYNC_DELETE,
     ASYNC_CHECK_UPDATE,
-    ASYNC_DOWNLOAD_UPDATE
+    ASYNC_DOWNLOAD_UPDATE,
+    ASYNC_SEARCH_MEMBERS
 };
 
 struct AsyncJobResult
@@ -123,6 +151,7 @@ struct AsyncJobResult
     std::vector<Guild> guilds;
     std::vector<Channel> channels;
     std::vector<Message> messages;
+    std::vector<MentionEntry> members;
     bool selectNewest;
     std::string focusMessageId;
     std::string latestTag;
@@ -140,6 +169,7 @@ struct WorkerArgs
     std::string guildId;
     std::string channelId;
     std::string messageId;
+    std::string query;
     std::string path;
     std::string body;
     bool selectNewest;
@@ -184,7 +214,10 @@ enum ControlId
     ID_MENU_LOGOUT = 407,
     ID_MENU_JUMP_REPLY = 408,
     ID_MENU_ATTACHMENTS = 409,
-    ID_MENU_CHECK_UPDATE = 410
+    ID_MENU_CHECK_UPDATE = 410,
+    ID_MENU_INSERT_MENTION = 411,
+    ID_MENU_TOGGLE_MARKDOWN = 412,
+    ID_MENU_OLDER = 413
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
@@ -231,10 +264,14 @@ static bool UpdatingLists = false;
 static bool InChatView = false;
 static bool MenuOpen = false;
 static bool QuittingPrompt = false;
+
+static int ThemeMode = THEME_DARK;
 static bool SendReplyPing = true;
 static bool Use12hTime = false;
+static bool UseMarkdown = true;
 static int MessageLoadCount = 12;
 static bool AutoSendTyping = false;
+
 static DWORD LastTypingTick = 0;
 static bool NetBusy = false;
 static bool RefreshAfterWrite = false;
@@ -244,6 +281,7 @@ static std::string LoggedInUsername;
 static std::vector<Guild> Guilds;
 static std::vector<Channel> Channels;
 static std::vector<Message> Messages;
+static int SelectedGuild = 0;
 static int SelectedChannel = -1;
 static int SelectedMessageIdx = -1;
 
@@ -256,6 +294,7 @@ static void StartLoadMessages(const std::string& paginationType,
 static void StartCheckGitHubUpdates();
 static void StartDownloadReleaseExe(const std::string& assetUrl,
                                      const std::string& assetName);
+static void StartSearchMembersForMention(const std::string& query);
 static void ImportTokenFromFile();
 static void Login();
 static void StartSendChatMessage(bool asReply);
@@ -263,8 +302,11 @@ static void StartEditMessage();
 static void StartDeleteMessage();
 static void JumpToSelectedReply();
 static void ShowSelectedMessageAttachments();
+static void ShowMentionPickerDialog();
+static void InsertTextAtMessageCaret(const std::string& textToInsert);
 static void SendTypingIndicator();
 static void ToggleReplyPing();
+static void ToggleMarkdown();
 static void ShowPreferences();
 static void ShowAbout();
 static void Logout();
@@ -286,13 +328,55 @@ static void CloseActiveMenu();
 static void PopulateMessageList(bool selectNewest,
                                 const std::string& focusMessageId = "");
 static void UpdateSendControlsForSelectedChannel();
+static void PersistCurrentSettings();
+
+static COLORREF GetBgColor()
+{
+    if (ThemeMode == THEME_BLACK) return RGB(0, 0, 0);
+    if (ThemeMode == THEME_DARK) return RGB(30, 31, 34);
+    return GetSysColor(COLOR_WINDOW);
+}
+
+static COLORREF GetSurfaceColor()
+{
+    if (ThemeMode == THEME_BLACK) return RGB(10, 10, 12);
+    if (ThemeMode == THEME_DARK) return RGB(43, 45, 49);
+    return GetSysColor(COLOR_BTNFACE);
+}
+
+static COLORREF GetFgColor()
+{
+    if (ThemeMode == THEME_BLACK) return RGB(255, 255, 255);
+    if (ThemeMode == THEME_DARK) return RGB(242, 243, 245);
+    return GetSysColor(COLOR_WINDOWTEXT);
+}
+
+static COLORREF GetMutedColor()
+{
+    if (ThemeMode == THEME_BLACK) return RGB(175, 175, 175);
+    if (ThemeMode == THEME_DARK) return RGB(148, 155, 164);
+    return GetSysColor(COLOR_GRAYTEXT);
+}
+
+static COLORREF GetLinkColor()
+{
+    if (ThemeMode == THEME_SYSTEM) return GetSysColor(COLOR_HOTLIGHT);
+    return RGB(88, 166, 255);
+}
+
+static COLORREF GetMonoBgColor()
+{
+    if (ThemeMode == THEME_BLACK) return RGB(32, 34, 38);
+    if (ThemeMode == THEME_DARK) return RGB(56, 58, 64);
+    return RGB(224, 224, 224);
+}
 
 static void RecreateSystemBrushes()
 {
     if (WindowBrush != 0) { DeleteObject(WindowBrush); WindowBrush = 0; }
     if (FaceBrush != 0) { DeleteObject(FaceBrush); FaceBrush = 0; }
-    WindowBrush = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
-    FaceBrush = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
+    WindowBrush = CreateSolidBrush(GetBgColor());
+    FaceBrush = CreateSolidBrush(GetSurfaceColor());
 }
 
 static void EnsureTaskbarVisible(HWND window)
@@ -682,6 +766,291 @@ static void UpdateSendControlsForSelectedChannel()
         SetWindowText(ReplyButton, allowed ? TEXT("Reply") : TEXT("Locked"));
 }
 
+static std::string ResolveMentionTag(const std::string& rawTag,
+                                     const Message& msg)
+{
+    // <@12345> or <@!12345>
+    if (rawTag.size() >= 4 && rawTag[0] == '<' && rawTag[1] == '@' &&
+        rawTag[rawTag.size() - 1] == '>')
+    {
+        size_t idStart = 2;
+        if (rawTag[2] == '!') idStart = 3;
+        std::string uid = rawTag.substr(idStart, rawTag.size() - idStart - 1);
+        size_t i = 0;
+        for (i = 0; i < msg.mentions.size(); ++i)
+        {
+            if (msg.mentions[i].id == uid && !msg.mentions[i].displayName.empty())
+                return "@" + msg.mentions[i].displayName;
+        }
+        return "@" + uid;
+    }
+
+    // <#12345>
+    if (rawTag.size() >= 4 && rawTag[0] == '<' && rawTag[1] == '#' &&
+        rawTag[rawTag.size() - 1] == '>')
+    {
+        std::string cid = rawTag.substr(2, rawTag.size() - 3);
+        size_t i = 0;
+        for (i = 0; i < Channels.size(); ++i)
+        {
+            if (Channels[i].id == cid && !Channels[i].name.empty())
+                return "#" + Channels[i].name;
+        }
+        return "#" + cid;
+    }
+
+    return rawTag;
+}
+
+static void AppendRun(std::vector<FormattedRun>& out, const std::string& txt,
+                      bool bold, bool italic, bool mono, bool link, bool subtext)
+{
+    if (txt.empty()) return;
+    if (!out.empty())
+    {
+        FormattedRun& prev = out.back();
+        if (prev.bold == bold && prev.italic == italic &&
+            prev.monospace == mono && prev.link == link &&
+            prev.subtext == subtext)
+        {
+            prev.text += txt;
+            return;
+        }
+    }
+    FormattedRun r;
+    r.text = txt;
+    r.bold = bold;
+    r.italic = italic;
+    r.monospace = mono;
+    r.link = link;
+    r.subtext = subtext;
+    out.push_back(r);
+}
+
+static std::vector<FormattedRun> ParseMessageRuns(const Message& msg)
+{
+    std::vector<FormattedRun> runs;
+
+    std::string prefix;
+    std::string timeStr = FormatSnowflakeTime(msg.id);
+    if (!timeStr.empty()) prefix += "[" + timeStr + "] ";
+    if (!msg.replyToId.empty())
+    {
+        prefix += msg.replyAuthor.empty()
+            ? "[Rep] "
+            : ("[Rep:" + msg.replyAuthor + "] ");
+    }
+    if (!msg.attachments.empty())
+    {
+        char attBuf[24];
+        sprintf(attBuf, "[Att:%u] ", (unsigned int)msg.attachments.size());
+        prefix += attBuf;
+    }
+    if (!prefix.empty())
+        AppendRun(runs, prefix, false, false, false, false, true);
+
+    AppendRun(runs, msg.author + ": ", true, false, false, false, false);
+
+    const std::string& src = msg.content;
+    bool bold = false;
+    bool italic = false;
+    bool mono = false;
+    bool subtext = false;
+    bool lineStart = true;
+
+    size_t i = 0;
+    while (i < src.size())
+    {
+        char c = src[i];
+        if (c == '\r') { ++i; continue; }
+
+        if (c == '\n')
+        {
+            AppendRun(runs, " ", false, false, mono, false, false);
+            subtext = false;
+            lineStart = true;
+            ++i;
+            continue;
+        }
+
+        if (UseMarkdown && !mono)
+        {
+            if (lineStart && c == '#')
+            {
+                size_t p = i;
+                while (p < src.size() && src[p] == '#') ++p;
+                if (p - i <= 3 && p < src.size() && src[p] == ' ')
+                {
+                    bold = true;
+                    i = p + 1;
+                    lineStart = false;
+                    continue;
+                }
+            }
+            if (lineStart && c == '-' && i + 2 < src.size() &&
+                src[i + 1] == '#' && src[i + 2] == ' ')
+            {
+                subtext = true;
+                i += 3;
+                lineStart = false;
+                continue;
+            }
+            if (c == '*')
+            {
+                if (i + 1 < src.size() && src[i + 1] == '*')
+                {
+                    if (bold || src.find("**", i + 2) != std::string::npos)
+                    {
+                        bold = !bold;
+                        i += 2;
+                        lineStart = false;
+                        continue;
+                    }
+                }
+                else
+                {
+                    if (italic || src.find('*', i + 1) != std::string::npos)
+                    {
+                        italic = !italic;
+                        i += 1;
+                        lineStart = false;
+                        continue;
+                    }
+                }
+            }
+            if (c == '<' && i + 2 < src.size() &&
+                (src[i + 1] == '@' || src[i + 1] == '#'))
+            {
+                size_t closePos = src.find('>', i + 2);
+                if (closePos != std::string::npos && closePos - i < 32)
+                {
+                    std::string tag = src.substr(i, closePos - i + 1);
+                    AppendRun(runs, ResolveMentionTag(tag, msg),
+                              true, italic, false, true, false);
+                    i = closePos + 1;
+                    lineStart = false;
+                    continue;
+                }
+            }
+            if (c == 'h' &&
+                (src.compare(i, 7, "http://") == 0 ||
+                 src.compare(i, 8, "https://") == 0))
+            {
+                size_t endUrl = i;
+                while (endUrl < src.size())
+                {
+                    char u = src[endUrl];
+                    if (u == ' ' || u == '\t' || u == '\n' || u == '\r' ||
+                        u == '<' || u == '>' || u == '"' || u == '\'')
+                        break;
+                    ++endUrl;
+                }
+                AppendRun(runs, src.substr(i, endUrl - i),
+                          false, italic, false, true, false);
+                i = endUrl;
+                lineStart = false;
+                continue;
+            }
+        }
+
+        if (UseMarkdown && c == '`')
+        {
+            if (mono || src.find('`', i + 1) != std::string::npos)
+            {
+                mono = !mono;
+                ++i;
+                lineStart = false;
+                continue;
+            }
+        }
+
+        AppendRun(runs, std::string(1, c), bold, italic, mono, false, subtext);
+        lineStart = false;
+        ++i;
+    }
+
+    if (msg.edited)
+        AppendRun(runs, " (edited)", false, true, false, false, true);
+
+    return runs;
+}
+
+static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
+{
+    if (maxWidth < 24) maxWidth = 24;
+    std::vector<FormattedRun> runs = ParseMessageRuns(msg);
+    std::string flat;
+    size_t i = 0;
+    for (i = 0; i < runs.size(); ++i)
+        flat += runs[i].text;
+    if (flat.empty()) flat = " ";
+
+    TString wide = Utf8ToWide(flat);
+    RECT rc;
+    rc.left = 0;
+    rc.top = 0;
+    rc.right = maxWidth - 6;
+    rc.bottom = 0;
+    DrawText(hdc, wide.c_str(), (int)wide.size(), &rc,
+             DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+    int h = (rc.bottom - rc.top) + 4;
+    if (h < 15) h = 15;
+    if (h > 96) h = 96;
+    return h;
+}
+
+static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
+{
+    if (dis == 0 || dis->itemID < 0 || (size_t)dis->itemID >= Messages.size())
+        return;
+
+    const Message& msg = Messages[dis->itemID];
+    bool selected = (dis->itemState & ODS_SELECTED) != 0;
+
+    COLORREF bg = selected
+        ? GetSysColor(COLOR_HIGHLIGHT)
+        : GetBgColor();
+    HBRUSH hbr = CreateSolidBrush(bg);
+    FillRect(dis->hDC, &dis->rcItem, hbr);
+    DeleteObject(hbr);
+
+    HFONT baseFont = (HFONT)GetStockObject(SYSTEM_FONT);
+    LOGFONT lf;
+    ZeroMemory(&lf, sizeof(lf));
+    GetObject(baseFont, sizeof(lf), &lf);
+    lf.lfWeight = FW_BOLD;
+    HFONT boldFont = CreateFontIndirect(&lf);
+
+    std::vector<FormattedRun> runs = ParseMessageRuns(msg);
+    std::string flat;
+    size_t i = 0;
+    for (i = 0; i < runs.size(); ++i)
+        flat += runs[i].text;
+
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, selected
+        ? GetSysColor(COLOR_HIGHLIGHTTEXT)
+        : GetFgColor());
+
+    HFONT prevFont = (HFONT)SelectObject(dis->hDC, boldFont);
+    RECT textRect = dis->rcItem;
+    textRect.left += 3;
+    textRect.right -= 3;
+    textRect.top += 2;
+    textRect.bottom -= 2;
+
+    try
+    {
+        TString wide = Utf8ToWide(flat);
+        DrawText(dis->hDC, wide.c_str(), (int)wide.size(), &textRect,
+                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    }
+    catch (const std::string&) {}
+
+    SelectObject(dis->hDC, prevFont);
+    DeleteObject(boldFont);
+}
+
 static void OnLeftSoftkey()
 {
     PromptQuit();
@@ -706,9 +1075,12 @@ static void OnRightSoftkey()
             AppendMenu(menu, MF_STRING, ID_MENU_JUMP_REPLY, TEXT("Jump to reply"));
         if (hasAttachments)
             AppendMenu(menu, MF_STRING, ID_MENU_ATTACHMENTS, TEXT("Attachments"));
-        AppendMenu(menu, MF_STRING, ID_MENU_REFRESH, TEXT("Refresh"));
+        AppendMenu(menu, MF_STRING, ID_MENU_INSERT_MENTION, TEXT("Insert @mention"));
+        AppendMenu(menu, MF_STRING, ID_MENU_OLDER, TEXT("Load older"));
         AppendMenu(menu, MF_STRING, ID_MENU_NEWER, TEXT("Newer msgs"));
-        AppendMenu(menu, MF_STRING, ID_MENU_TYPING, TEXT("Send typing"));
+        AppendMenu(menu, MF_STRING, ID_MENU_REFRESH, TEXT("Refresh"));
+        AppendMenu(menu, MF_STRING, ID_MENU_TOGGLE_MARKDOWN,
+                   UseMarkdown ? TEXT("Markdown: ON") : TEXT("Markdown: OFF"));
         AppendMenu(menu, MF_STRING, ID_MENU_PING,
                    SendReplyPing ? TEXT("Reply ping: ON") : TEXT("Reply ping: OFF"));
         AppendMenu(menu, MF_SEPARATOR, 0, 0);
@@ -797,6 +1169,21 @@ static bool RunCommandId(int cmdId)
     case ID_MENU_ATTACHMENTS:
         MenuOpen = false;
         ShowSelectedMessageAttachments();
+        return true;
+    case ID_MENU_INSERT_MENTION:
+        MenuOpen = false;
+        ShowMentionPickerDialog();
+        return true;
+    case ID_MENU_OLDER:
+        MenuOpen = false;
+        if (!Messages.empty())
+            StartLoadMessages("before", Messages.front().id, false);
+        else
+            SetStatus("No older messages.");
+        return true;
+    case ID_MENU_TOGGLE_MARKDOWN:
+        MenuOpen = false;
+        ToggleMarkdown();
         return true;
     case ID_MENU_CHECK_UPDATE:
         MenuOpen = false;
@@ -950,6 +1337,11 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                 if (total > 0)
                 {
                     int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+                    if (cur <= 0 && !Messages.empty())
+                    {
+                        StartLoadMessages("before", Messages.front().id, false);
+                        return 0;
+                    }
                     if (cur < 0 || cur >= total) cur = total - 1;
                     else if (cur > 0) --cur;
                     SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
@@ -1201,12 +1593,10 @@ static void BuildFocusOrder(std::vector<HWND>& out)
     {
         candidates[count++] = GuildList;
         candidates[count++] = ChannelList;
-        candidates[count++] = OlderButton;
         candidates[count++] = MessageList;
         candidates[count++] = MessageEdit;
         candidates[count++] = SendButton;
         candidates[count++] = ReplyButton;
-        candidates[count++] = RefreshButton;
         candidates[count++] = EditButton;
         candidates[count++] = DeleteButton;
     }
@@ -1350,7 +1740,7 @@ static void ShowLogin()
 
     UpdateSoftkeys();
     UpdateButtonCursorHighlight(ProxyEdit);
-    SetStatus("TLSP: 127.0.0.1:80");
+    SetStatus("TLSP: " + ResolveEffectiveProxy());
     if (ProxyEdit) SetFocus(ProxyEdit);
 }
 
@@ -1368,16 +1758,16 @@ static void ShowChat()
     ShowWindow(GuildList, SW_SHOW);
     ShowWindow(ChannelList, SW_SHOW);
     ShowWindow(StatusText, SW_SHOW);
-    ShowWindow(OlderButton, SW_SHOW);
     ShowWindow(MessageList, SW_SHOW);
     ShowWindow(MessageEdit, SW_SHOW);
     ShowWindow(SendButton, SW_SHOW);
     ShowWindow(ReplyButton, SW_SHOW);
-    ShowWindow(RefreshButton, SW_SHOW);
     ShowWindow(EditButton, SW_SHOW);
     ShowWindow(DeleteButton, SW_SHOW);
 
+    ShowWindow(OlderButton, SW_HIDE);
     ShowWindow(NewerButton, SW_HIDE);
+    ShowWindow(RefreshButton, SW_HIDE);
     ShowWindow(TypingButton, SW_HIDE);
     ShowWindow(PingButton, SW_HIDE);
     ShowWindow(LogoutButton, SW_HIDE);
@@ -1503,6 +1893,105 @@ static void ShowSelectedMessageAttachments()
     }
 }
 
+static void InsertTextAtMessageCaret(const std::string& textToInsert)
+{
+    if (MessageEdit == 0 || textToInsert.empty()) return;
+
+    std::string oldUtf8 = ReadControlUtf8(MessageEdit);
+    DWORD selStart = 0, selEnd = 0;
+    SendMessage(MessageEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+
+    TString oldWide = Utf8ToWide(oldUtf8);
+    int caret = (int)selStart;
+    if (caret < 0) caret = 0;
+    if (caret > (int)oldWide.size()) caret = (int)oldWide.size();
+
+    TString beforeW = oldWide.substr(0, caret);
+    TString afterW = oldWide.substr(caret);
+    std::string before = WideToUtf8(beforeW);
+    std::string after = WideToUtf8(afterW);
+
+    bool needLeadingSpace = (!before.empty() &&
+                             std::string(" ([{").find(before[before.size() - 1]) == std::string::npos);
+    bool needTrailingSpace = (after.empty() ||
+                              std::string(" )]}").find(after[0]) == std::string::npos);
+
+    std::string added;
+    if (needLeadingSpace) added += " ";
+    added += textToInsert;
+    if (needTrailingSpace) added += " ";
+
+    std::string nextUtf8 = before + added + after;
+    TString nextWide = Utf8ToWide(nextUtf8);
+    SetWindowText(MessageEdit, nextWide.c_str());
+
+    int newCaret = caret + (int)Utf8ToWide(added).size();
+    SetFocus(MessageEdit);
+    SendMessage(MessageEdit, EM_SETSEL, (WPARAM)newCaret, (LPARAM)newCaret);
+    SetStatus("Inserted " + textToInsert);
+}
+
+static void ShowMentionPickerDialog()
+{
+    // Collect recent unique authors from current messages first
+    std::vector<MentionEntry> candidates;
+    size_t i = 0;
+    for (i = 0; i < Messages.size() && candidates.size() < 6; ++i)
+    {
+        if (Messages[i].authorId.empty() || Messages[i].author.empty()) continue;
+        bool seen = false;
+        size_t j = 0;
+        for (j = 0; j < candidates.size(); ++j)
+        {
+            if (candidates[j].id == Messages[i].authorId)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+        {
+            MentionEntry e;
+            e.id = Messages[i].authorId;
+            e.displayName = Messages[i].author;
+            candidates.push_back(e);
+        }
+    }
+
+    if (!candidates.empty())
+    {
+        std::string prompt = "Quick mention recent author:\r\n";
+        for (i = 0; i < candidates.size() && i < 4; ++i)
+        {
+            char line[128];
+            sprintf(line, "%u) @%s\r\n",
+                    (unsigned int)(i + 1), candidates[i].displayName.c_str());
+            prompt += line;
+        }
+        prompt += "\r\nYes = @" + candidates[0].displayName +
+                  ", No = Search guild members";
+
+        TString widePrompt = Utf8ToWide(prompt);
+        int ans = ShowSystemDialog(widePrompt.c_str(), TEXT("Insert @mention"),
+                                   MB_YESNO | MB_ICONQUESTION);
+        if (ans == IDYES)
+        {
+            InsertTextAtMessageCaret("<@" + candidates[0].id + ">");
+            return;
+        }
+    }
+
+    if (SelectedGuild >= 0 && (size_t)SelectedGuild < Guilds.size() &&
+        Guilds[SelectedGuild].id != "@me")
+    {
+        StartSearchMembersForMention("a");
+    }
+    else
+    {
+        SetStatus("No guild members to search in DM.");
+    }
+}
+
 static void PopulateMessageList(bool selectNewest,
                                 const std::string& focusMessageId)
 {
@@ -1521,45 +2010,31 @@ static void PopulateMessageList(bool selectNewest,
         SelectedMessageIdx = (int)Messages.size() - 1;
     }
 
+    RECT listRect;
+    GetClientRect(MessageList, &listRect);
+    int listW = listRect.right - listRect.left;
+    if (listW < 40) listW = 170;
+
+    HDC hdc = GetDC(MessageList);
+    HFONT baseFont = (HFONT)GetStockObject(SYSTEM_FONT);
+    LOGFONT lf;
+    ZeroMemory(&lf, sizeof(lf));
+    GetObject(baseFont, sizeof(lf), &lf);
+    lf.lfWeight = FW_BOLD;
+    HFONT boldFont = CreateFontIndirect(&lf);
+    HFONT prevFont = (HFONT)SelectObject(hdc, boldFont);
+
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
     {
-        const Message& m = Messages[idx];
-        std::string timeStr = FormatSnowflakeTime(m.id);
-        std::string line;
-        if (!timeStr.empty()) line += "[" + timeStr + "] ";
-        if (!m.replyToId.empty())
-        {
-            line += m.replyAuthor.empty()
-                ? "[Rep] "
-                : ("[Rep:" + m.replyAuthor + "] ");
-        }
-        if (!m.attachments.empty())
-        {
-            char attBuf[24];
-            sprintf(attBuf, "[Att:%u] ", (unsigned int)m.attachments.size());
-            line += attBuf;
-        }
-        line += m.author + ": ";
-
-        size_t c = 0;
-        for (c = 0; c < m.content.size(); ++c)
-        {
-            char ch = m.content[c];
-            if (ch == '\r' || ch == '\n') line += ' ';
-            else line += ch;
-        }
-
-        try
-        {
-            TString wideLine = Utf8ToWide(line);
-            SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)wideLine.c_str());
-        }
-        catch (const std::string&)
-        {
-            SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)TEXT(""));
-        }
+        SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)TEXT(""));
+        int h = MeasureFormattedHeight(hdc, Messages[idx], listW);
+        SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)idx, (LPARAM)h);
     }
+
+    SelectObject(hdc, prevFont);
+    DeleteObject(boldFont);
+    ReleaseDC(MessageList, hdc);
 
     if (!focusMessageId.empty())
     {
@@ -1575,7 +2050,7 @@ static void PopulateMessageList(bool selectNewest,
         SendMessage(MessageList, LB_SETCURSEL, (WPARAM)target, 0);
         if (selectNewest)
         {
-            int topIdx = count - 4;
+            int topIdx = count - 3;
             if (topIdx < 0) topIdx = 0;
             SendMessage(MessageList, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
         }
@@ -1684,6 +2159,29 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                 args->proxy, args->exeAssetUrl, args->exeAssetName);
             res->ok = true;
         }
+        else if (args->op == ASYNC_SEARCH_MEMBERS)
+        {
+            DiscordApi api(args->proxy, args->token);
+            JsonValue list = api.Get(
+                std::string("/guilds/") + args->guildId +
+                "/members/search?query=" + args->query + "&limit=8");
+            int i = 0;
+            for (i = 0; i < list.Count(); ++i)
+            {
+                const JsonValue& member = list.At(i);
+                const JsonValue& user = member.Get("user");
+                MentionEntry m;
+                m.id = JsonString(user, "id", "");
+                m.displayName = JsonString(member, "nick", "");
+                if (m.displayName.empty())
+                    m.displayName = JsonString(user, "global_name", "");
+                if (m.displayName.empty())
+                    m.displayName = JsonString(user, "username", "");
+                if (!m.id.empty() && !m.displayName.empty())
+                    res->members.push_back(m);
+            }
+            res->ok = true;
+        }
         else
         {
             DiscordApi api(args->proxy, args->token);
@@ -1767,7 +2265,10 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                     Message msg;
                     msg.id = JsonString(item, "id", "");
                     msg.content = JsonString(item, "content", "");
+                    msg.edited = (item.Get("edited_timestamp").GetType() == JsonValue::String);
+
                     const JsonValue& author = item.Get("author");
+                    msg.authorId = JsonString(author, "id", "");
                     msg.author = JsonString(author, "global_name", "");
                     if (msg.author.empty())
                         msg.author = JsonString(author, "username", "User");
@@ -1795,6 +2296,23 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                             info.url = JsonString(attObj, "url", "");
                             info.sizeStr = JsonString(attObj, "size", "");
                             msg.attachments.push_back(info);
+                        }
+                    }
+
+                    const JsonValue& mList = item.Get("mentions");
+                    if (mList.GetType() == JsonValue::Array)
+                    {
+                        int mIdx = 0;
+                        for (mIdx = 0; mIdx < mList.Count(); ++mIdx)
+                        {
+                            const JsonValue& mObj = mList.At(mIdx);
+                            MentionEntry me;
+                            me.id = JsonString(mObj, "id", "");
+                            me.displayName = JsonString(mObj, "global_name", "");
+                            if (me.displayName.empty())
+                                me.displayName = JsonString(mObj, "username", "");
+                            if (!me.id.empty())
+                                msg.mentions.push_back(me);
                         }
                     }
 
@@ -1870,6 +2388,33 @@ static void HandleAsyncDone(AsyncJobResult* res)
     {
         RefreshAfterWrite = false;
         SetStatus(res->error.empty() ? "Error" : res->error);
+        delete res;
+        return;
+    }
+
+    if (res->op == ASYNC_SEARCH_MEMBERS)
+    {
+        if (res->members.empty())
+        {
+            SetStatus("No matching members.");
+        }
+        else if (res->members.size() == 1)
+        {
+            InsertTextAtMessageCaret("<@" + res->members[0].id + ">");
+        }
+        else
+        {
+            std::string msg = "Insert @" + res->members[0].displayName + "?\r\n";
+            size_t i = 1;
+            for (i = 1; i < res->members.size() && i < 4; ++i)
+                msg += "Also found: @" + res->members[i].displayName + "\r\n";
+            TString wideMsg = Utf8ToWide(msg);
+            if (ShowSystemDialog(wideMsg.c_str(), TEXT("Member Search"),
+                                 MB_YESNO | MB_ICONQUESTION) == IDYES)
+            {
+                InsertTextAtMessageCaret("<@" + res->members[0].id + ">");
+            }
+        }
         delete res;
         return;
     }
@@ -1957,7 +2502,10 @@ static void HandleAsyncDone(AsyncJobResult* res)
         for (i = 0; i < Guilds.size(); ++i)
             AddComboItem(GuildList, Guilds[i].name);
         if (!Guilds.empty())
+        {
             SendMessage(GuildList, CB_SETCURSEL, 0, 0);
+            SelectedGuild = 0;
+        }
         UpdatingLists = false;
         delete res;
         if (!Guilds.empty())
@@ -2037,6 +2585,21 @@ static void HandleAsyncDone(AsyncJobResult* res)
     delete res;
 }
 
+static void StartSearchMembersForMention(const std::string& query)
+{
+    if (SelectedGuild < 0 || (size_t)SelectedGuild >= Guilds.size() ||
+        Guilds[SelectedGuild].id == "@me")
+        return;
+
+    WorkerArgs* args = new WorkerArgs();
+    args->op = ASYNC_SEARCH_MEMBERS;
+    args->proxy = CurrentProxy;
+    args->token = CurrentToken;
+    args->guildId = Guilds[SelectedGuild].id;
+    args->query = query;
+    LaunchAsync(args, "Searching...");
+}
+
 static void StartCheckGitHubUpdates()
 {
     WorkerArgs* args = new WorkerArgs();
@@ -2069,6 +2632,7 @@ static void StartLoadGuilds()
 static void StartLoadChannels(int guildIndex)
 {
     if (guildIndex < 0 || (size_t)guildIndex >= Guilds.size()) return;
+    SelectedGuild = guildIndex;
     Channels.clear();
     Messages.clear();
     SelectedChannel = -1;
@@ -2130,14 +2694,47 @@ static void SendTypingIndicator()
     catch (const std::string&) {}
 }
 
+static void PersistCurrentSettings()
+{
+    AppSettings s;
+    s.themeMode = ThemeMode;
+    s.use12hTime = Use12hTime;
+    s.autoSendTyping = AutoSendTyping;
+    s.sendReplyPing = SendReplyPing;
+    s.useMarkdown = UseMarkdown;
+    s.messageLoadCount = MessageLoadCount;
+    Storage::SaveSettings(s);
+}
+
 static void ToggleReplyPing()
 {
     SendReplyPing = !SendReplyPing;
+    PersistCurrentSettings();
     SetStatus(SendReplyPing ? "Reply ping ON" : "Reply ping OFF");
+}
+
+static void ToggleMarkdown()
+{
+    UseMarkdown = !UseMarkdown;
+    PersistCurrentSettings();
+    SetStatus(UseMarkdown ? "Markdown ON" : "Markdown OFF");
+    if (InChatView && !Messages.empty())
+        PopulateMessageList(false);
 }
 
 static void ShowPreferences()
 {
+    int themeAns = ShowSystemDialog(
+        TEXT("Theme:\r\nYes = Dark, No = Black\r\n(Cancel keeps System)"),
+        TEXT("Theme"),
+        MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (themeAns == IDYES) ThemeMode = THEME_DARK;
+    else if (themeAns == IDNO) ThemeMode = THEME_BLACK;
+    else if (themeAns == IDCANCEL) ThemeMode = THEME_SYSTEM;
+
+    RecreateSystemBrushes();
+    ForceFullScreenRedraw();
+
     int res = ShowSystemDialog(
         TEXT("Use 12-hour time?\r\n(Yes = 12h, No = 24h)"),
         TEXT("Preferences"),
@@ -2154,12 +2751,15 @@ static void ShowPreferences()
     else if (MessageLoadCount == 20) MessageLoadCount = 8;
     else MessageLoadCount = 12;
 
+    PersistCurrentSettings();
+
+    const char* tLabel = (ThemeMode == THEME_BLACK) ? "Blk" :
+                         (ThemeMode == THEME_DARK) ? "Drk" : "Sys";
     char buf[96];
-    sprintf(buf, "%s | Load=%d | Typ=%s",
-            Use12hTime ? "12h" : "24h",
-            MessageLoadCount,
-            AutoSendTyping ? "On" : "Off");
+    sprintf(buf, "%s | %s | Load=%d",
+            tLabel, Use12hTime ? "12h" : "24h", MessageLoadCount);
     SetStatus(buf);
+
     if (InChatView && SelectedChannel >= 0)
         StartLoadMessages("", "", true);
 }
@@ -2288,6 +2888,7 @@ static void Login()
 
         Storage::SaveProxy(CurrentProxy);
         Storage::SaveToken(CurrentToken);
+        PersistCurrentSettings();
         ShowChat();
         StartLoadGuilds();
     }
@@ -2470,7 +3071,6 @@ static void Layout(HWND window)
 
     int comboH = 16;
     int statusH = 13;
-    int topBtnH = 13;
     int btnH = 15;
     int editH = 16;
     int gap = 2;
@@ -2482,31 +3082,24 @@ static void Layout(HWND window)
     y += comboH + gap;
     MoveWindow(StatusText, margin, y, width - margin * 2, statusH, TRUE);
     y += statusH + gap;
-    MoveWindow(OlderButton, margin, y, width - margin * 2, topBtnH, TRUE);
-    y += topBtnH + gap;
 
-    int bottomBarH = editH + btnH * 2 + gap * 3 + 1;
+    int bottomBarH = editH + btnH + gap * 2 + 1;
     int msgTop = y;
     int msgH = height - msgTop - bottomBarH;
-    if (msgH < 28) msgH = 28;
+    if (msgH < 32) msgH = 32;
 
     MoveWindow(MessageList, margin, msgTop, width - margin * 2, msgH, TRUE);
 
     int editY = msgTop + msgH + gap;
     MoveWindow(MessageEdit, margin, editY, width - margin * 2, editH, TRUE);
 
-    int row1Y = editY + editH + gap;
-    int halfW = (width - margin * 2 - gap) / 2;
-    MoveWindow(SendButton, margin, row1Y, halfW, btnH, TRUE);
-    MoveWindow(ReplyButton, margin + halfW + gap, row1Y,
-               width - margin - (margin + halfW + gap), btnH, TRUE);
-
-    int row2Y = row1Y + btnH + gap;
-    int thirdW = (width - margin * 2 - gap * 2) / 3;
-    MoveWindow(RefreshButton, margin, row2Y, thirdW, btnH, TRUE);
-    MoveWindow(EditButton, margin + thirdW + gap, row2Y, thirdW, btnH, TRUE);
-    MoveWindow(DeleteButton, margin + (thirdW + gap) * 2, row2Y,
-               width - margin - (margin + (thirdW + gap) * 2), btnH, TRUE);
+    int rowY = editY + editH + gap;
+    int quarterW = (width - margin * 2 - gap * 3) / 4;
+    MoveWindow(SendButton, margin, rowY, quarterW, btnH, TRUE);
+    MoveWindow(ReplyButton, margin + quarterW + gap, rowY, quarterW, btnH, TRUE);
+    MoveWindow(EditButton, margin + (quarterW + gap) * 2, rowY, quarterW, btnH, TRUE);
+    MoveWindow(DeleteButton, margin + (quarterW + gap) * 3, rowY,
+               width - margin - (margin + (quarterW + gap) * 3), btnH, TRUE);
 }
 
 static void AttachButtonSubclass(HWND btn)
@@ -2520,6 +3113,15 @@ static void AttachButtonSubclass(HWND btn)
 
 static void CreateControls(HWND window)
 {
+    AppSettings saved = Storage::LoadSettings();
+    ThemeMode = saved.themeMode;
+    Use12hTime = saved.use12hTime;
+    AutoSendTyping = saved.autoSendTyping;
+    SendReplyPing = saved.sendReplyPing;
+    UseMarkdown = saved.useMarkdown;
+    MessageLoadCount = saved.messageLoadCount;
+    RecreateSystemBrushes();
+
     ProxyLabel = AddControl(TEXT("STATIC"), TEXT("TLSP (127.0.0.1:80)"),
                             SS_LEFT, ID_PROXY_LABEL, window);
     ProxyEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER | ES_AUTOHSCROLL |
@@ -2541,8 +3143,8 @@ static void CreateControls(HWND window)
     OlderButton = AddControl(TEXT("BUTTON"), TEXT("Load older"),
                            BS_PUSHBUTTON | WS_TABSTOP, ID_OLDER, window);
     MessageList = AddControl(TEXT("LISTBOX"), TEXT(""),
-                           LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL |
-                           WS_BORDER | WS_TABSTOP, ID_MESSAGES, window);
+                           LBS_NOTIFY | LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT |
+                           WS_VSCROLL | WS_BORDER | WS_TABSTOP, ID_MESSAGES, window);
     MessageEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER |
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
     NewerButton = AddControl(TEXT("BUTTON"), TEXT("New"), BS_PUSHBUTTON,
@@ -2627,6 +3229,23 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         HandleAsyncDone((AsyncJobResult*)lParam);
         return 0;
 
+    case WM_MEASUREITEM:
+        if (wParam == ID_MESSAGES)
+        {
+            MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
+            mis->itemHeight = 16;
+            return TRUE;
+        }
+        break;
+
+    case WM_DRAWITEM:
+        if (wParam == ID_MESSAGES)
+        {
+            DrawFormattedMessageItem((const DRAWITEMSTRUCT*)lParam);
+            return TRUE;
+        }
+        break;
+
     case WM_SYSCOLORCHANGE:
         RecreateSystemBrushes();
         ForceFullScreenRedraw();
@@ -2635,8 +3254,8 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_CTLCOLORSTATIC:
         {
             HDC hdc = (HDC)wParam;
-            SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
-            SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
+            SetTextColor(hdc, GetFgColor());
+            SetBkColor(hdc, GetSurfaceColor());
             return (LRESULT)FaceBrush;
         }
 
@@ -2644,16 +3263,17 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_CTLCOLORLISTBOX:
         {
             HDC hdc = (HDC)wParam;
-            SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
-            SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
+            SetTextColor(hdc, GetFgColor());
+            SetBkColor(hdc, GetBgColor());
             return (LRESULT)WindowBrush;
         }
 
     case WM_CTLCOLORBTN:
         {
             HDC hdc = (HDC)wParam;
-            SetTextColor(hdc, GetSysColor(COLOR_BTNTEXT));
-            SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
+            SetTextColor(hdc, ThemeMode == THEME_SYSTEM
+                ? GetSysColor(COLOR_BTNTEXT) : GetFgColor());
+            SetBkColor(hdc, GetSurfaceColor());
             return (LRESULT)FaceBrush;
         }
 
