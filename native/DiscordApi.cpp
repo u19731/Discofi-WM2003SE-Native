@@ -64,6 +64,37 @@ static int FindHeaderEnd(const std::string& value)
     return position == std::string::npos ? -1 : (int)position;
 }
 
+static int ParseHttpStatusCode(const std::string& headers,
+                               std::string& outStatusLine)
+{
+    size_t lineEnd = headers.find("\r\n");
+    outStatusLine = (lineEnd == std::string::npos)
+        ? headers
+        : headers.substr(0, lineEnd);
+
+    while (!outStatusLine.empty() &&
+           (outStatusLine[outStatusLine.size() - 1] == '\r' ||
+            outStatusLine[outStatusLine.size() - 1] == ' ' ||
+            outStatusLine[outStatusLine.size() - 1] == '\t'))
+    {
+        outStatusLine.erase(outStatusLine.size() - 1);
+    }
+
+    size_t firstSpace = outStatusLine.find(' ');
+    if (firstSpace == std::string::npos)
+        return -1;
+
+    size_t codeStart = firstSpace + 1;
+    while (codeStart < outStatusLine.size() && outStatusLine[codeStart] == ' ')
+        ++codeStart;
+
+    if (codeStart >= outStatusLine.size() ||
+        outStatusLine[codeStart] < '0' || outStatusLine[codeStart] > '9')
+        return -1;
+
+    return atoi(outStatusLine.c_str() + codeStart);
+}
+
 static std::string DecodeChunked(const std::string& input)
 {
     std::string output;
@@ -322,8 +353,11 @@ static std::string ExecuteHttpSingle(const std::string& proxyUrl,
     std::string headers = response.substr(0, headerEnd);
     std::string responseBody = response.substr(headerEnd + 4);
     std::string lowerHeaders = Lower(headers);
-    if (lowerHeaders.find("transfer-encoding: chunked") != std::string::npos)
+    if (!responseBody.empty() &&
+        lowerHeaders.find("transfer-encoding: chunked") != std::string::npos)
+    {
         responseBody = DecodeChunked(responseBody);
+    }
 
     if (outHeaders != 0)
         *outHeaders = headers;
@@ -399,12 +433,10 @@ std::string DiscordApi::GetUrlRaw(const std::string& fullUrl)
         std::string responseBody = ExecuteHttpSingle(
             proxy_, request, 8 * 1024 * 1024, &headers);
 
-        size_t lineEnd = headers.find("\r\n");
-        std::string statusLine = headers.substr(0, lineEnd);
-        size_t firstSpace = statusLine.find(' ');
-        if (firstSpace == std::string::npos)
+        std::string statusLine;
+        int status = ParseHttpStatusCode(headers, statusLine);
+        if (status < 0)
             throw std::string("The proxy returned an invalid HTTP status line.");
-        int status = atoi(statusLine.c_str() + firstSpace + 1);
 
         if (status == 301 || status == 302 || status == 303 ||
             status == 307 || status == 308)
@@ -457,23 +489,25 @@ JsonValue DiscordApi::Request(const char* method, const std::string& requestedPa
     std::string responseBody = ExecuteHttpSingle(
         proxy_, request, 1024 * 1024, &headers);
 
-    size_t lineEnd = headers.find("\r\n");
-    std::string statusLine = headers.substr(0, lineEnd);
-    size_t firstSpace = statusLine.find(' ');
-    if (firstSpace == std::string::npos)
+    std::string statusLine;
+    int status = ParseHttpStatusCode(headers, statusLine);
+    if (status < 0)
         throw std::string("The proxy returned an invalid HTTP status line.");
-    int status = atoi(statusLine.c_str() + firstSpace + 1);
+
     if (status < 200 || status >= 300)
     {
-        try
+        if (!responseBody.empty())
         {
-            JsonValue error = JsonValue::Parse(responseBody);
-            const std::string& message = error.Get("message").AsString();
-            if (!message.empty()) throw std::string("Discord: ") + message;
-        }
-        catch (const std::string& error)
-        {
-            if (error.compare(0, 9, "Discord: ") == 0) throw;
+            try
+            {
+                JsonValue error = JsonValue::Parse(responseBody);
+                const std::string& message = error.Get("message").AsString();
+                if (!message.empty()) throw std::string("Discord: ") + message;
+            }
+            catch (const std::string& error)
+            {
+                if (error.compare(0, 9, "Discord: ") == 0) throw;
+            }
         }
         throw std::string("Discord returned HTTP error ") + statusLine + ".";
     }
