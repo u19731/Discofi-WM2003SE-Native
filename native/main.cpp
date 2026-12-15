@@ -68,6 +68,9 @@ type_info::~type_info() {}
 #ifndef LBS_OWNERDRAWVARIABLE
 #define LBS_OWNERDRAWVARIABLE 0x0020L
 #endif
+#ifndef DT_END_ELLIPSIS
+#define DT_END_ELLIPSIS 0x00008000
+#endif
 
 #define WM_ASYNC_DONE (WM_APP + 1)
 
