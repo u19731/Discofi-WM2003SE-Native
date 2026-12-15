@@ -23,6 +23,9 @@ type_info::~type_info() {}
 
 #define DISCOFI_APP_VERSION_A DISCOFI_STR(DISCOFI_VERSION_TOKEN)
 
+#ifndef LBS_OWNERDRAWFIXED
+#define LBS_OWNERDRAWFIXED 0x0010L
+#endif
 #ifndef VK_TSOFT1
 #define VK_TSOFT1 0x70
 #endif
@@ -360,6 +363,7 @@ static void PopulateMessageList(bool selectNewest,
                                 const std::string& focusMessageId = "");
 static void UpdateSendControlsForSelectedChannel();
 static void PersistCurrentSettings();
+static void OnChannelSelectionChanged();
 
 static COLORREF GetBgColor()
 {
@@ -1502,6 +1506,19 @@ static bool RunCommandId(int cmdId)
     default:
         return false;
     }
+}
+
+static void OnChannelSelectionChanged()
+{
+    if (UpdatingLists || ChannelList == 0) return;
+    int newIdx = (int)SendMessage(ChannelList, CB_GETCURSEL, 0, 0);
+    if (newIdx < 0) return;
+    if (newIdx == SelectedChannel && !Messages.empty()) return;
+    SelectedChannel = newIdx;
+    LastSeenMessageId.erase();
+    HistoryPageOffset = 0;
+    UpdateSendControlsForSelectedChannel();
+    StartLoadMessages("", "", true);
 }
 
 static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
@@ -3534,16 +3551,17 @@ static void Layout(HWND window)
         return;
     }
 
-    int comboH = 17;
+    int comboH = 18;
+    int dropH = 110;
     int statusH = 14;
     int btnH = 16;
     int editH = 18;
     int gap = 2;
 
     int y = 1;
-    MoveWindow(GuildList, margin, y, innerW, comboH, TRUE);
+    MoveWindow(GuildList, margin, y, innerW, comboH + dropH, TRUE);
     y += comboH + gap;
-    MoveWindow(ChannelList, margin, y, innerW, comboH, TRUE);
+    MoveWindow(ChannelList, margin, y, innerW, comboH + dropH, TRUE);
     y += comboH + gap;
     MoveWindow(StatusText, margin, y, innerW, statusH, TRUE);
     y += statusH + gap;
@@ -3786,18 +3804,13 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_COMMAND:
         if (RunCommandId((int)LOWORD(wParam)))
             return 0;
-        if (HIWORD(wParam) == CBN_SELCHANGE && !UpdatingLists)
+        if (!UpdatingLists &&
+            (HIWORD(wParam) == CBN_SELCHANGE || HIWORD(wParam) == CBN_SELENDOK))
         {
             if (LOWORD(wParam) == ID_GUILDS)
                 StartLoadChannels((int)SendMessage(GuildList, CB_GETCURSEL, 0, 0));
             else if (LOWORD(wParam) == ID_CHANNELS)
-            {
-                SelectedChannel = (int)SendMessage(ChannelList, CB_GETCURSEL, 0, 0);
-                LastSeenMessageId.erase();
-                HistoryPageOffset = 0;
-                UpdateSendControlsForSelectedChannel();
-                StartLoadMessages("", "", true);
-            }
+                OnChannelSelectionChanged();
             return 0;
         }
         if (LOWORD(wParam) == ID_MESSAGES && HIWORD(wParam) == LBN_SELCHANGE)
