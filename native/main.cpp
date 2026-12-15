@@ -177,6 +177,7 @@ struct AsyncJobResult
     std::vector<Message> messages;
     std::vector<MentionEntry> members;
     bool selectNewest;
+    bool notifyOnNew;
     std::string focusMessageId;
     std::string latestTag;
     std::string releaseUrl;
@@ -197,6 +198,7 @@ struct WorkerArgs
     std::string path;
     std::string body;
     bool selectNewest;
+    bool notifyOnNew;
     std::string focusMessageId;
     std::string exeAssetUrl;
     std::string exeAssetName;
@@ -243,6 +245,7 @@ enum ControlId
     ID_MENU_TOGGLE_MARKDOWN = 412,
     ID_MENU_OLDER = 413,
     ID_MENU_MSG_ACTIONS = 414,
+    ID_MENU_CHECK_NEW = 415,
     ID_MSG_ACT_REPLY = 420,
     ID_MSG_ACT_EDIT = 421,
     ID_MSG_ACT_DELETE = 422,
@@ -302,6 +305,7 @@ static int ThemeMode = THEME_DARK;
 static bool SendReplyPing = true;
 static bool Use12hTime = false;
 static bool UseMarkdown = true;
+static bool NotifySoundEnabled = true;
 static int MessageLoadCount = 12;
 static bool AutoSendTyping = false;
 
@@ -309,6 +313,7 @@ static DWORD LastTypingTick = 0;
 static bool NetBusy = false;
 static bool RefreshAfterWrite = false;
 static int HistoryPageOffset = 0;
+static std::string LastSeenMessageId;
 static std::string CurrentToken;
 static std::string CurrentProxy = DefaultTlspProxy;
 static std::string CurrentUserId;
@@ -325,7 +330,8 @@ static void StartLoadGuilds();
 static void StartLoadChannels(int guildIndex);
 static void StartLoadMessages(const std::string& paginationType,
                               const std::string& anchorId, bool selectNewest,
-                              const std::string& focusMessageId = "");
+                              const std::string& focusMessageId = "",
+                              bool notifyOnNew = false);
 static void StartCheckGitHubUpdates();
 static void StartDownloadReleaseExe(const std::string& assetUrl,
                                      const std::string& assetName);
@@ -341,6 +347,7 @@ static void ShowSelectedMessageActionMenu();
 static void CopySelectedMessageToBox();
 static void MentionSelectedMessageAuthor();
 static void ShowSelectedMessageUrls();
+static void TriggerMessageNotification(const Message& msg);
 static void ShowMentionPickerDialog();
 static void InsertTextAtMessageCaret(const std::string& textToInsert);
 static void SendTypingIndicator();
@@ -720,6 +727,60 @@ static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
         ForceFullScreenRedraw();
     }
     return result;
+}
+
+static void PlayAlertSound()
+{
+    if (!NotifySoundEnabled) return;
+    MessageBeep(MB_ICONASTERISK);
+}
+
+static std::string FormatNotificationText(const Message& msg)
+{
+    std::string locLabel = "in chat";
+    if (SelectedChannel >= 0 && (size_t)SelectedChannel < Channels.size())
+    {
+        const Channel& ch = Channels[SelectedChannel];
+        if (ch.isDm)
+        {
+            locLabel = "in DM";
+        }
+        else if (SelectedGuild >= 0 && (size_t)SelectedGuild < Guilds.size())
+        {
+            locLabel = "in #" + ch.name + " (" + Guilds[SelectedGuild].name + ")";
+        }
+        else
+        {
+            locLabel = "in #" + ch.name;
+        }
+    }
+
+    std::string snippet = msg.content;
+    if (snippet.empty() && !msg.attachments.empty())
+        snippet = "[Attachment: " + msg.attachments[0].filename + "]";
+    if (snippet.size() > 90)
+        snippet = snippet.substr(0, 87) + "...";
+
+    return msg.author + " " + locLabel + ": \"" + snippet + "\"";
+}
+
+static void TriggerMessageNotification(const Message& msg)
+{
+    PlayAlertSound();
+    std::string text = FormatNotificationText(msg);
+    SetStatus(text);
+    try
+    {
+        std::string fullDialog = text + "\r\n\r\nJump to latest messages?";
+        TString wideDialog = Utf8ToWide(fullDialog);
+        if (ShowSystemDialog(wideDialog.c_str(), TEXT("New Message"),
+                             MB_YESNO | MB_ICONINFORMATION) == IDYES)
+        {
+            HistoryPageOffset = 0;
+            StartLoadMessages("", "", true);
+        }
+    }
+    catch (const std::string&) {}
 }
 
 static std::string ToLowerAscii(const std::string& s)
@@ -1370,6 +1431,7 @@ static void OnRightSoftkey()
                                (size_t)SelectedMessageIdx < Messages.size());
         if (hasSelectedMsg)
             AppendMenu(menu, MF_STRING, ID_MENU_MSG_ACTIONS, TEXT("Message actions..."));
+        AppendMenu(menu, MF_STRING, ID_MENU_CHECK_NEW, TEXT("Check new (notify)"));
         AppendMenu(menu, MF_STRING, ID_MENU_INSERT_MENTION, TEXT("Insert @mention"));
         AppendMenu(menu, MF_STRING, ID_MENU_OLDER, TEXT("Older messages"));
         if (HistoryPageOffset > 0)
@@ -1461,6 +1523,15 @@ static bool RunCommandId(int cmdId)
     case ID_MENU_MSG_ACTIONS:
         MenuOpen = false;
         ShowSelectedMessageActionMenu();
+        return true;
+    case ID_MENU_CHECK_NEW:
+        MenuOpen = false;
+        if (SelectedChannel >= 0 && !LastSeenMessageId.empty())
+            StartLoadMessages("after", LastSeenMessageId, false, "", true);
+        else if (SelectedChannel >= 0)
+            StartLoadMessages("", "", true, "", true);
+        else
+            SetStatus("Select a channel first.");
         return true;
     case ID_MSG_ACT_REPLY:
         MenuOpen = false;
@@ -2500,6 +2571,7 @@ static void PopulateMessageList(bool selectNewest,
         return;
     }
 
+    LastSeenMessageId = Messages.back().id;
     RecomputeAuthorClustering(Messages);
 
     if (selectNewest || SelectedMessageIdx < 0 ||
@@ -2621,6 +2693,7 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
     res->op = args->op;
     res->ok = false;
     res->selectNewest = args->selectNewest;
+    res->notifyOnNew = args->notifyOnNew;
     res->focusMessageId = args->focusMessageId;
     res->exeAssetUrl = args->exeAssetUrl;
     res->exeAssetName = args->exeAssetName;
@@ -3042,6 +3115,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
         UpdatingLists = true;
         Channels = res->channels;
         Messages.clear();
+        LastSeenMessageId.clear();
         SelectedChannel = -1;
         SelectedMessageIdx = -1;
         HistoryPageOffset = 0;
@@ -3076,6 +3150,21 @@ static void HandleAsyncDone(AsyncJobResult* res)
 
     if (res->op == ASYNC_MESSAGES)
     {
+        bool hadNotifyRequest = res->notifyOnNew;
+        if (hadNotifyRequest && !res->messages.empty())
+        {
+            Message newest = res->messages.back();
+            delete res;
+            TriggerMessageNotification(newest);
+            return;
+        }
+        if (hadNotifyRequest && res->messages.empty())
+        {
+            delete res;
+            SetStatus("No new messages.");
+            return;
+        }
+
         Messages = res->messages;
         PopulateMessageList(res->selectNewest, res->focusMessageId);
         if (SelectedChannel >= 0 && (size_t)SelectedChannel < Channels.size() &&
@@ -3159,6 +3248,7 @@ static void StartLoadChannels(int guildIndex)
     SelectedGuild = guildIndex;
     Channels.clear();
     Messages.clear();
+    LastSeenMessageId.clear();
     SelectedChannel = -1;
     SelectedMessageIdx = -1;
     HistoryPageOffset = 0;
@@ -3177,7 +3267,8 @@ static void StartLoadChannels(int guildIndex)
 
 static void StartLoadMessages(const std::string& paginationType,
                               const std::string& anchorId, bool selectNewest,
-                              const std::string& focusMessageId)
+                              const std::string& focusMessageId,
+                              bool notifyOnNew)
 {
     if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size())
         return;
@@ -3198,8 +3289,9 @@ static void StartLoadMessages(const std::string& paginationType,
     args->token = CurrentToken;
     args->path = path;
     args->selectNewest = selectNewest;
+    args->notifyOnNew = notifyOnNew;
     args->focusMessageId = focusMessageId;
-    LaunchAsync(args, "Loading...");
+    LaunchAsync(args, notifyOnNew ? "Checking new..." : "Loading...");
 }
 
 static void SendTypingIndicator()
@@ -3265,6 +3357,12 @@ static void ShowPreferences()
         TEXT("Preferences"),
         MB_YESNO | MB_ICONQUESTION);
     Use12hTime = (res == IDYES);
+
+    res = ShowSystemDialog(
+        TEXT("Play alert sound on new message check?"),
+        TEXT("Preferences"),
+        MB_YESNO | MB_ICONQUESTION);
+    NotifySoundEnabled = (res == IDYES);
 
     res = ShowSystemDialog(
         TEXT("Send typing indicator on GPRS?"),
@@ -3546,6 +3644,7 @@ static void Logout()
         CurrentToken = "";
         CurrentUserId = "";
         LoggedInUsername = "";
+        LastSeenMessageId.clear();
         HistoryPageOffset = 0;
         Messages.clear();
         Channels.clear();
@@ -3854,6 +3953,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             else if (LOWORD(wParam) == ID_CHANNELS)
             {
                 SelectedChannel = (int)SendMessage(ChannelList, CB_GETCURSEL, 0, 0);
+                LastSeenMessageId.clear();
                 HistoryPageOffset = 0;
                 UpdateSendControlsForSelectedChannel();
                 StartLoadMessages("", "", true);
