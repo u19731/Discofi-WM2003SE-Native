@@ -304,6 +304,8 @@ static bool UseMarkdown = true;
 static bool NotifySoundEnabled = true;
 static int MessageLoadCount = 12;
 static bool AutoSendTyping = true;
+static bool CheckUpdateBeforeLogin = false;
+static bool PendingLoginAfterUpdateCheck = false;
 
 static DWORD LastTypingTick = 0;
 static bool NetBusy = false;
@@ -329,12 +331,13 @@ static void StartLoadMessages(const std::string& paginationType,
                               const std::string& anchorId, bool selectNewest,
                               const std::string& focusMessageId = "",
                               bool notifyOnNew = false);
-static void StartCheckGitHubUpdates();
+static void StartCheckGitHubUpdates(bool continueLoginAfter = false);
 static void StartDownloadReleaseExe(const std::string& assetUrl,
                                      const std::string& assetName);
 static void StartSearchMembersForMention(const std::string& query);
 static void ImportTokenFromFile();
 static void Login();
+static void ContinueLogin();
 static void StartSendChatMessage(bool asReply);
 static void StartEditMessage();
 static void StartDeleteMessage();
@@ -373,6 +376,16 @@ static void PopulateMessageList(bool selectNewest,
 static void UpdateSendControlsForSelectedChannel();
 static void PersistCurrentSettings();
 static void OnChannelSelectionChanged();
+
+static bool IsWindowsMobile5OrLater()
+{
+    OSVERSIONINFO osvi;
+    ZeroMemory(&osvi, sizeof(osvi));
+    osvi.dwOSVersionInfoSize = sizeof(osvi);
+    if (!GetVersionEx(&osvi))
+        return false;
+    return osvi.dwMajorVersion >= 5;
+}
 
 static COLORREF GetBgColor()
 {
@@ -1339,6 +1352,29 @@ static std::string BuildMessageListLine(const Message& msg)
     return line;
 }
 
+static std::string BuildStylizedMessageListLine(const Message& msg)
+{
+    std::string line = "[" + msg.author + "]";
+    std::string timeStr = FormatSnowflakeTime(msg.id);
+    if (!timeStr.empty())
+        line += " @ " + timeStr;
+    if (!msg.replyToId.empty())
+    {
+        line += msg.replyAuthor.empty()
+            ? " | Reply"
+            : (" | Reply to @" + msg.replyAuthor);
+    }
+    line += " -> " + FormatDisplayBody(msg);
+    return line;
+}
+
+static std::string FormatMessageListEntry(const Message& msg)
+{
+    if (IsWindowsMobile5OrLater())
+        return BuildStylizedMessageListLine(msg);
+    return BuildMessageListLine(msg);
+}
+
 static std::string ExtractFirstUrlFromText(const std::string& text)
 {
     size_t pos = text.find("https://");
@@ -1530,7 +1566,7 @@ static bool RunCommandId(int cmdId)
         return true;
     case ID_MENU_CHECK_UPDATE:
         MenuOpen = false;
-        StartCheckGitHubUpdates();
+        StartCheckGitHubUpdates(false);
         return true;
     case ID_MENU_PREFS:
         MenuOpen = false;
@@ -2553,7 +2589,7 @@ static void PopulateMessageList(bool selectNewest,
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
     {
-        std::string line = BuildMessageListLine(Messages[idx]);
+        std::string line = FormatMessageListEntry(Messages[idx]);
         TString wideLine;
         try { wideLine = Utf8ToWide(line); }
         catch (const std::string&) { wideLine = TEXT("(message)"); }
@@ -2957,11 +2993,15 @@ static void HandleAsyncDone(AsyncJobResult* res)
     if (!res->ok)
     {
         RefreshAfterWrite = false;
+        bool resumeLogin = PendingLoginAfterUpdateCheck;
+        PendingLoginAfterUpdateCheck = false;
         std::string errMsg = res->error.empty() ? "Error" : res->error;
         if (errMsg.find("501") != std::string::npos)
             errMsg = "501 Not Implemented (tlsp GET/HEAD/POST only)";
         SetStatus(errMsg);
         delete res;
+        if (resumeLogin)
+            ContinueLogin();
         return;
     }
 
@@ -2993,6 +3033,9 @@ static void HandleAsyncDone(AsyncJobResult* res)
 
     if (res->op == ASYNC_CHECK_UPDATE)
     {
+        bool resumeLogin = PendingLoginAfterUpdateCheck;
+        PendingLoginAfterUpdateCheck = false;
+
         std::string currentVer = DISCOFI_APP_VERSION_A;
         bool sameVer = (currentVer == res->latestTag) ||
                        ("v" + currentVer == res->latestTag) ||
@@ -3012,6 +3055,8 @@ static void HandleAsyncDone(AsyncJobResult* res)
             }
             catch (const std::string&) {}
             delete res;
+            if (resumeLogin)
+                ContinueLogin();
             return;
         }
 
@@ -3046,6 +3091,8 @@ static void HandleAsyncDone(AsyncJobResult* res)
                 TEXT("Download Update"), MB_OK | MB_ICONINFORMATION);
         }
         delete res;
+        if (resumeLogin)
+            ContinueLogin();
         return;
     }
 
@@ -3191,8 +3238,9 @@ static void StartSearchMembersForMention(const std::string& query)
     LaunchAsync(args, "Searching...");
 }
 
-static void StartCheckGitHubUpdates()
+static void StartCheckGitHubUpdates(bool continueLoginAfter)
 {
+    PendingLoginAfterUpdateCheck = continueLoginAfter;
     WorkerArgs* args = new WorkerArgs();
     args->op = ASYNC_CHECK_UPDATE;
     args->proxy = ResolveEffectiveProxy();
@@ -3354,13 +3402,20 @@ static void ShowPreferences()
         MB_YESNO | MB_ICONQUESTION);
     MessageLoadCount = (res == IDYES) ? 20 : 12;
 
+    res = ShowSystemDialog(
+        TEXT("Check for updates before signing in?\r\n(Default: No)"),
+        TEXT("Login Updates"),
+        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+    CheckUpdateBeforeLogin = (res == IDYES);
+
     PersistCurrentSettings();
 
     const char* tLabel = (ThemeMode == THEME_BLACK) ? "Blk" :
                          (ThemeMode == THEME_DARK) ? "Drk" : "Sys";
-    char buf[96];
-    sprintf(buf, "%s | %s | %d msgs",
-            tLabel, Use12hTime ? "12h" : "24h", MessageLoadCount);
+    char buf[120];
+    sprintf(buf, "%s | %s | %d msgs | UpdLogin:%s",
+            tLabel, Use12hTime ? "12h" : "24h", MessageLoadCount,
+            CheckUpdateBeforeLogin ? "Yes" : "No");
     SetStatus(buf);
 
     if (InChatView && SelectedChannel >= 0)
@@ -3441,6 +3496,7 @@ static std::string FormatApiLoginError(const std::string& rawError)
 
 static void ShowLoginError(const std::string& reason)
 {
+    PendingLoginAfterUpdateCheck = false;
     std::string formatted = FormatApiLoginError(reason);
     SetStatus("Fail: " + formatted);
     TString wideMsg(Utf8ToWide(formatted));
@@ -3458,6 +3514,36 @@ static std::string FetchLoggedInUserLabel(const JsonValue& me)
     if (display.empty())
         display = "Account";
     return display;
+}
+
+static void ContinueLogin()
+{
+    try
+    {
+        SetStatus("Attempting sign in...");
+        JsonValue me = DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me");
+        CurrentUserId = JsonString(me, "id", "");
+        LoggedInUsername = FetchLoggedInUserLabel(me);
+        HistoryPageOffset = 0;
+
+        Storage::SaveProxy(CurrentProxy);
+        Storage::SaveToken(CurrentToken);
+        PersistCurrentSettings();
+        ShowChat();
+        StartLoadGuilds();
+    }
+    catch (const std::string& error)
+    {
+        ShowLoginError(error);
+    }
+    catch (const char* error)
+    {
+        ShowLoginError(error ? std::string(error) : std::string("Login error."));
+    }
+    catch (...)
+    {
+        ShowLoginError("Unexpected login error.");
+    }
 }
 
 static void Login()
@@ -3487,17 +3573,13 @@ static void Login()
         SetWindowText(ProxyEdit, wideProxy.c_str());
         SetWindowText(TokenEdit, wideToken.c_str());
 
-        SetStatus("Attempting sign in...");
-        JsonValue me = DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me");
-        CurrentUserId = JsonString(me, "id", "");
-        LoggedInUsername = FetchLoggedInUserLabel(me);
-        HistoryPageOffset = 0;
+        if (CheckUpdateBeforeLogin)
+        {
+            StartCheckGitHubUpdates(true);
+            return;
+        }
 
-        Storage::SaveProxy(CurrentProxy);
-        Storage::SaveToken(CurrentToken);
-        PersistCurrentSettings();
-        ShowChat();
-        StartLoadGuilds();
+        ContinueLogin();
     }
     catch (const std::string& error)
     {
@@ -3749,6 +3831,7 @@ static void CreateControls(HWND window)
     SendReplyPing = saved.sendReplyPing;
     UseMarkdown = saved.useMarkdown;
     MessageLoadCount = saved.messageLoadCount;
+    CheckUpdateBeforeLogin = false;
     RecreateUiResources();
 
     ProxyLabel = AddControl(TEXT("STATIC"), TEXT("Proxy (127.0.0.1:80)"),
