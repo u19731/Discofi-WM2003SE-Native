@@ -166,6 +166,12 @@ static std::string ExtractHeaderLocation(const std::string& headers)
             std::string val = line.substr(9);
             size_t s = 0;
             while (s < val.size() && (val[s] == ' ' || val[s] == '\t')) ++s;
+            while (val.size() > s &&
+                   (val[val.size() - 1] == '\r' || val[val.size() - 1] == '\n' ||
+                    val[val.size() - 1] == ' ' || val[val.size() - 1] == '\t'))
+            {
+                val.erase(val.size() - 1);
+            }
             return val.substr(s);
         }
 
@@ -173,6 +179,29 @@ static std::string ExtractHeaderLocation(const std::string& headers)
         pos = lineEnd + 2;
     }
     return "";
+}
+
+static std::string ResolveRedirectUrl(const std::string& currentUrl,
+                                    const std::string& targetHost,
+                                    const std::string& loc)
+{
+    if (loc.empty()) return "";
+    if (loc.compare(0, 7, "http://") == 0 || loc.compare(0, 8, "https://") == 0)
+        return loc;
+    if (loc[0] == '/')
+        return "http://" + targetHost + loc;
+
+    size_t schemePos = currentUrl.find("://");
+    size_t pathStart = (schemePos == std::string::npos)
+        ? 0
+        : currentUrl.find('/', schemePos + 3);
+    if (pathStart == std::string::npos)
+        return "http://" + targetHost + "/" + loc;
+
+    size_t lastSlash = currentUrl.rfind('/');
+    if (lastSlash < pathStart)
+        return currentUrl.substr(0, pathStart) + "/" + loc;
+    return currentUrl.substr(0, lastSlash + 1) + loc;
 }
 
 static std::string ExecuteHttpSingle(const std::string& proxyUrl,
@@ -383,9 +412,7 @@ std::string DiscordApi::GetUrlRaw(const std::string& fullUrl)
             std::string loc = ExtractHeaderLocation(headers);
             if (loc.empty())
                 throw std::string("Redirect with no Location header.");
-            if (loc[0] == '/')
-                loc = "http://" + targetHost + loc;
-            currentUrl = loc;
+            currentUrl = ResolveRedirectUrl(currentUrl, targetHost, loc);
             continue;
         }
 
