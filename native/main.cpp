@@ -3326,7 +3326,6 @@ static void StartLoadMessages(const std::string& paginationType,
 
 static void SendTypingIndicator()
 {
-    if (!AutoSendTyping) return;
     if (!CanSendInCurrentChannel(0)) return;
     DWORD now = GetTickCount();
     if (LastTypingTick != 0 && (now - LastTypingTick) < 10000)
@@ -3399,10 +3398,6 @@ static void ShowPreferences()
         TEXT("Preferences"),
         MB_YESNO | MB_ICONQUESTION);
     AutoSendTyping = (res == IDYES);
-
-    if (MessageLoadCount == 12) MessageLoadCount = 20;
-    else if (MessageLoadCount == 20) MessageLoadCount = 8;
-    else MessageLoadCount = 12;
 
     PersistCurrentSettings();
 
