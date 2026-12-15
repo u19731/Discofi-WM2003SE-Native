@@ -2312,6 +2312,7 @@ static void ShowSelectedMessageActionMenu()
     }
 
     const Message& m = Messages[SelectedMessageIdx];
+    bool isOwnMessage = (!CurrentUserId.empty() && m.authorId == CurrentUserId);
     bool hasUrl = !ExtractFirstUrlFromText(m.content).empty();
 
     HMENU menu = CreatePopupMenu();
@@ -2328,6 +2329,13 @@ static void ShowSelectedMessageActionMenu()
         AppendMenu(menu, MF_STRING, ID_MENU_JUMP_REPLY, TEXT("Jump to reply"));
     if (!m.attachments.empty())
         AppendMenu(menu, MF_STRING, ID_MENU_ATTACHMENTS, TEXT("Attachments"));
+
+    if (isOwnMessage || CurrentUserId.empty())
+    {
+        AppendMenu(menu, MF_SEPARATOR, 0, 0);
+        AppendMenu(menu, MF_STRING, ID_MSG_ACT_EDIT, TEXT("Edit message"));
+        AppendMenu(menu, MF_STRING, ID_MSG_ACT_DELETE, TEXT("Delete message"));
+    }
 
     POINT pt;
     RECT listRect;
@@ -2889,6 +2897,18 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                          args->body);
                 res->ok = true;
             }
+            else if (args->op == ASYNC_EDIT)
+            {
+                api.Patch(std::string("/channels/") + args->channelId + "/messages/" +
+                          args->messageId, args->body);
+                res->ok = true;
+            }
+            else if (args->op == ASYNC_DELETE)
+            {
+                api.Delete(std::string("/channels/") + args->channelId + "/messages/" +
+                           args->messageId);
+                res->ok = true;
+            }
         }
     }
     catch (const std::string& err)
@@ -2939,7 +2959,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
         RefreshAfterWrite = false;
         std::string errMsg = res->error.empty() ? "Error" : res->error;
         if (errMsg.find("501") != std::string::npos)
-            errMsg = "tlsp only supports GET, HEAD, POST";
+            errMsg = "501 Not Implemented (tlsp GET/HEAD/POST only)";
         SetStatus(errMsg);
         delete res;
         return;
@@ -3138,9 +3158,10 @@ static void HandleAsyncDone(AsyncJobResult* res)
         return;
     }
 
-    if (res->op == ASYNC_SEND)
+    if (res->op == ASYNC_SEND || res->op == ASYNC_EDIT || res->op == ASYNC_DELETE)
     {
-        SetWindowText(MessageEdit, TEXT(""));
+        if (res->op == ASYNC_SEND)
+            SetWindowText(MessageEdit, TEXT(""));
         bool shouldRefresh = RefreshAfterWrite;
         RefreshAfterWrite = false;
         HistoryPageOffset = 0;
@@ -3539,18 +3560,60 @@ static void StartSendChatMessage(bool asReply)
 
 static void StartEditMessage()
 {
-    SetStatus("tlsp supports GET/HEAD/POST only (Edit 501)");
-    ShowSystemDialog(
-        TEXT("Editing messages requires HTTP PATCH, which the tlsp proxy does not support (501)."),
-        TEXT("Edit Unavailable"), MB_OK | MB_ICONINFORMATION);
+    try
+    {
+        std::string blockReason;
+        if (!CanSendInCurrentChannel(&blockReason))
+        {
+            SetStatus("Locked: " + blockReason);
+            return;
+        }
+        if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
+            throw std::string("Select a message to edit.");
+        if (!CurrentUserId.empty() &&
+            Messages[SelectedMessageIdx].authorId != CurrentUserId)
+            throw std::string("You can only edit your own messages.");
+        std::string content = ReadControlUtf8(MessageEdit);
+        if (content.empty()) throw std::string("Enter replacement text.");
+        std::string body = "{\"content\":" + JsonValue::StringifyString(content) + "}";
+
+        RefreshAfterWrite = true;
+        WorkerArgs* args = new WorkerArgs();
+        args->op = ASYNC_EDIT;
+        args->proxy = CurrentProxy;
+        args->token = CurrentToken;
+        args->channelId = Channels[SelectedChannel].id;
+        args->messageId = Messages[SelectedMessageIdx].id;
+        args->body = body;
+        LaunchAsync(args, "Editing...");
+    }
+    catch (const std::string& error) { SetStatus(error); }
 }
 
 static void StartDeleteMessage()
 {
-    SetStatus("tlsp supports GET/HEAD/POST only (Del 501)");
-    ShowSystemDialog(
-        TEXT("Deleting messages requires HTTP DELETE, which the tlsp proxy does not support (501)."),
-        TEXT("Delete Unavailable"), MB_OK | MB_ICONINFORMATION);
+    try
+    {
+        if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size() ||
+            SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
+            throw std::string("Select a message to delete.");
+        if (!CurrentUserId.empty() &&
+            Messages[SelectedMessageIdx].authorId != CurrentUserId)
+            throw std::string("You can only delete your own messages.");
+        if (ShowSystemDialog(TEXT("Delete selected message?"),
+                             TEXT("Discofi"), MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return;
+
+        RefreshAfterWrite = true;
+        WorkerArgs* args = new WorkerArgs();
+        args->op = ASYNC_DELETE;
+        args->proxy = CurrentProxy;
+        args->token = CurrentToken;
+        args->channelId = Channels[SelectedChannel].id;
+        args->messageId = Messages[SelectedMessageIdx].id;
+        LaunchAsync(args, "Deleting...");
+    }
+    catch (const std::string& error) { SetStatus(error); }
 }
 
 static void Logout()
