@@ -23,12 +23,6 @@ type_info::~type_info() {}
 
 #define DISCOFI_APP_VERSION_A DISCOFI_STR(DISCOFI_VERSION_TOKEN)
 
-#ifndef LBS_NOINTEGRALHEIGHT
-#define LBS_NOINTEGRALHEIGHT 0x0100L
-#endif
-#ifndef LBS_OWNERDRAWVARIABLE
-#define LBS_OWNERDRAWVARIABLE 0x0020L
-#endif
 #ifndef TBSTYLE_LIST
 #define TBSTYLE_LIST 0x1000
 #endif
@@ -73,9 +67,6 @@ type_info::~type_info() {}
 #endif
 #ifndef WM_SYSCOLORCHANGE
 #define WM_SYSCOLORCHANGE 0x0015
-#endif
-#ifndef DT_END_ELLIPSIS
-#define DT_END_ELLIPSIS 0x00008000
 #endif
 
 #define WM_ASYNC_DONE (WM_APP + 1)
@@ -330,10 +321,11 @@ static std::string LoggedInUsername;
 static std::vector<Guild> Guilds;
 static std::vector<Channel> Channels;
 static std::vector<Message> Messages;
-static std::vector<TString> WrappedMessageLines;
+static std::vector<int> RowToMessageIndex;
 static int SelectedGuild = 0;
 static int SelectedChannel = -1;
 static int SelectedMessageIdx = -1;
+static int LastWrappedWidth = 0;
 
 static void Layout(HWND window);
 static void StartLoadGuilds();
@@ -391,8 +383,6 @@ static void OnChannelSelectionChanged();
 static TString Utf8ToWide(const std::string& input);
 static std::string WideToUtf8(const TString& input);
 static std::string BuildMessageListLine(const Message& msg);
-static std::string BuildStylizedMessageListLine(const Message& msg);
-static std::string FormatMessageListEntry(const Message& msg, bool wm5Plus);
 
 static DetectedOsInfo DetectDeviceOsInfo()
 {
@@ -402,7 +392,7 @@ static DetectedOsInfo DetectDeviceOsInfo()
     info.build = 0;
     info.getVersionExOk = false;
     info.isWm5OrLater = false;
-    info.friendlyName = "Pre-WM5.0 (WM2003 / WM2003SE / CE <= 4.21)";
+    info.friendlyName = "Smartphone 2002 / WM2003 / CE <= 4.21";
     info.platformType = "Unknown";
 
 #if defined(_WIN32_WCE)
@@ -431,19 +421,24 @@ static DetectedOsInfo DetectDeviceOsInfo()
         info.minor = osvi.dwMinorVersion;
         info.build = LOWORD(osvi.dwBuildNumber);
 
-        if (info.major == 4 && info.minor == 21)
+        if (info.major == 3)
+        {
+            info.friendlyName = "Smartphone 2002 / Pocket PC 2002 (CE 3.0)";
+            info.isWm5OrLater = false;
+        }
+        else if (info.major == 4 && info.minor == 21)
         {
             info.friendlyName = "Windows Mobile 2003 / 2003SE (CE 4.21)";
             info.isWm5OrLater = false;
         }
         else if (info.major == 4)
         {
-            info.friendlyName = "Windows CE 4.x (Pre-WM5.0)";
+            info.friendlyName = "Windows CE 4.x";
             info.isWm5OrLater = false;
         }
         else if (info.major < 4 || (info.major == 5 && info.minor == 0))
         {
-            info.friendlyName = "Legacy Windows CE / Pre-WM5.0";
+            info.friendlyName = "Legacy Windows CE";
             info.isWm5OrLater = false;
         }
         else if (info.major == 5 && info.minor == 1)
@@ -456,34 +451,14 @@ static DetectedOsInfo DetectDeviceOsInfo()
             info.friendlyName = "Windows Mobile 6 / 6.1 / 6.5 (CE 5.2)";
             info.isWm5OrLater = true;
         }
-        else if (info.major == 5 && info.minor > 2)
+        else if (info.major >= 5)
         {
-            info.friendlyName = "Windows CE 5.x+ (WM5.0+)";
+            info.friendlyName = "Windows Mobile / CE 5+";
             info.isWm5OrLater = true;
         }
-        else if (info.major >= 6 && info.major <= 10)
-        {
-            info.friendlyName = "Windows CE / Mobile 6+ (WM5.0+)";
-            info.isWm5OrLater = true;
-        }
-        else
-        {
-            info.friendlyName = "Unconfirmed OS Version (Pre-WM5.0 fallback)";
-            info.isWm5OrLater = false;
-        }
-    }
-    else
-    {
-        info.friendlyName = "GetVersionEx Failed - Pre-WM5.0 Safe Mode";
-        info.isWm5OrLater = false;
     }
 
     return info;
-}
-
-static bool IsWm5OrLater()
-{
-    return DetectDeviceOsInfo().isWm5OrLater;
 }
 
 static COLORREF GetBgColor()
@@ -895,92 +870,119 @@ static void DrawActionButton(const DRAWITEMSTRUCT* dis)
     RECT rcText = dis->rcItem;
     InflateRect(&rcText, -1, 0);
     DrawText(dis->hDC, textToDraw.c_str(), (int)textToDraw.size(), &rcText,
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     SelectObject(dis->hDC, prevFont);
 }
 
-static int GetMessageListAvailWidth(HWND listHwnd)
+// ---------------------------------------------------------------------------
+// 100% Smartphone 2002 (CE 3.0) compatible multi-row ListBox word-wrapper.
+// Uses only standard single-height LISTBOX items + GetTextExtentPoint32.
+// ---------------------------------------------------------------------------
+static int GetMessageListInnerWidth(HWND listHwnd)
 {
-    int availW = 160;
+    int availW = 148;
     if (listHwnd != 0 && IsWindow(listHwnd))
     {
         RECT rcClient;
         GetClientRect(listHwnd, &rcClient);
         int w = (rcClient.right - rcClient.left) -
-                GetSystemMetrics(SM_CXVSCROLL) - 8;
+                GetSystemMetrics(SM_CXVSCROLL) - 6;
         if (w >= 40) availW = w;
     }
     return availW;
 }
 
-static TString WrapTextToWidth(HWND listHwnd, HFONT font,
-                               const TString& input, int availW)
+static void SplitWideTextIntoWrappedRows(HDC hdc, const TString& text,
+                                         int maxPixelWidth,
+                                         std::vector<TString>& outRows)
 {
-    if (input.empty() || availW <= 16) return input;
+    outRows.clear();
+    if (text.empty())
+    {
+        outRows.push_back(TString());
+        return;
+    }
 
-    HDC hdc = listHwnd ? GetDC(listHwnd) : GetDC(0);
-    if (hdc == 0) return input;
-    HFONT oldFont = font ? (HFONT)SelectObject(hdc, font) : 0;
-
-    TString result;
     size_t pos = 0;
-    size_t len = input.size();
+    size_t len = text.size();
+    bool firstRow = true;
 
     while (pos < len)
     {
-        size_t nl = input.find(TEXT('\n'), pos);
+        size_t nl = text.find(TEXT('\n'), pos);
         size_t segEnd = (nl == TString::npos) ? len : nl;
         size_t cur = pos;
 
         if (cur == segEnd)
         {
-            if (!result.empty()) result += TEXT('\n');
+            outRows.push_back(TString());
+            firstRow = false;
         }
 
         while (cur < segEnd)
         {
-            while (cur < segEnd && input[cur] == TEXT(' ') && cur > pos)
+            while (cur < segEnd && text[cur] == TEXT(' ') && cur > pos)
                 ++cur;
             if (cur >= segEnd) break;
 
-            int fitCount = 0;
-            SIZE sz;
-            sz.cx = 0;
-            sz.cy = 0;
+            TString prefix = firstRow ? TString() : TString(TEXT("  "));
             int rem = (int)(segEnd - cur);
-            if (!GetTextExtentExPoint(hdc, input.c_str() + cur, rem,
-                                      availW, &fitCount, 0, &sz))
+            int fit = 1;
+            int low = 1;
+            int high = rem;
+
+            while (low <= high)
             {
-                fitCount = 1;
-                while (fitCount < rem)
+                int mid = low + (high - low) / 2;
+                TString candidate = prefix;
+                candidate.append(text, cur, (size_t)mid);
+                SIZE sz;
+                sz.cx = 0;
+                sz.cy = 0;
+                if (hdc != 0 &&
+                    GetTextExtentPoint32(hdc, candidate.c_str(),
+                                         (int)candidate.size(), &sz))
                 {
-                    GetTextExtentPoint32(hdc, input.c_str() + cur,
-                                         fitCount + 1, &sz);
-                    if (sz.cx > availW) break;
-                    ++fitCount;
+                    if (sz.cx <= maxPixelWidth)
+                    {
+                        fit = mid;
+                        low = mid + 1;
+                    }
+                    else
+                    {
+                        high = mid - 1;
+                    }
+                }
+                else
+                {
+                    fit = mid;
+                    break;
                 }
             }
-            if (fitCount < 1) fitCount = 1;
-            if (fitCount > rem) fitCount = rem;
 
-            size_t breakEnd = cur + (size_t)fitCount;
+            if (fit < 1) fit = 1;
+            if (fit > rem) fit = rem;
+
+            size_t breakEnd = cur + (size_t)fit;
             if (breakEnd < segEnd)
             {
                 size_t sp = breakEnd;
-                while (sp > cur && input[sp - 1] != TEXT(' '))
+                while (sp > cur && text[sp - 1] != TEXT(' '))
                     --sp;
                 if (sp > cur)
                     breakEnd = sp;
             }
 
             size_t trimEnd = breakEnd;
-            while (trimEnd > cur && input[trimEnd - 1] == TEXT(' '))
+            while (trimEnd > cur && text[trimEnd - 1] == TEXT(' '))
                 --trimEnd;
 
-            if (!result.empty())
-                result += TEXT('\n');
-            result.append(input, cur, trimEnd - cur);
+            TString rowStr = prefix;
+            rowStr.append(text, cur, trimEnd - cur);
+            outRows.push_back(rowStr);
+
+            firstRow = false;
             cur = breakEnd;
         }
 
@@ -988,219 +990,31 @@ static TString WrapTextToWidth(HWND listHwnd, HFONT font,
         pos = nl + 1;
     }
 
-    if (oldFont) SelectObject(hdc, oldFont);
-    ReleaseDC(listHwnd ? listHwnd : 0, hdc);
-    return result;
+    if (outRows.empty())
+        outRows.push_back(TString());
 }
 
-static int CountTextLines(const TString& text)
+static int FindFirstRowForMessage(int msgIdx)
 {
-    if (text.empty()) return 1;
-    int lines = 1;
     size_t i = 0;
-    for (i = 0; i < text.size(); ++i)
+    for (i = 0; i < RowToMessageIndex.size(); ++i)
     {
-        if (text[i] == TEXT('\n'))
-            ++lines;
+        if (RowToMessageIndex[i] == msgIdx)
+            return (int)i;
     }
-    return lines;
+    return -1;
 }
 
-static int MeasureFontLineHeight(HDC hdc, HFONT font)
+static int FindLastRowForMessage(int msgIdx)
 {
-    if (hdc == 0) return 15;
-    HFONT oldFont = font ? (HFONT)SelectObject(hdc, font) : 0;
-    TEXTMETRIC tm;
-    ZeroMemory(&tm, sizeof(tm));
-    int lh = 15;
-    if (GetTextMetrics(hdc, &tm))
-        lh = tm.tmHeight + tm.tmExternalLeading;
-    if (oldFont) SelectObject(hdc, oldFont);
-    return (lh < 13) ? 13 : lh;
-}
-
-static int MeasureSegmentHeight(HDC hdc, HFONT font, const TCHAR* text,
-                                int len, int availW)
-{
-    if (hdc == 0 || text == 0 || len <= 0) return 16;
-    HFONT oldFont = font ? (HFONT)SelectObject(hdc, font) : 0;
-    RECT rcCalc;
-    rcCalc.left = 0;
-    rcCalc.top = 0;
-    rcCalc.right = availW;
-    rcCalc.bottom = 0;
-    DrawText(hdc, text, len, &rcCalc,
-             DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-    if (oldFont) SelectObject(hdc, oldFont);
-    int h = rcCalc.bottom - rcCalc.top;
-    return (h < 14) ? 14 : h;
-}
-
-static int ComputeWrappedMessageHeight(HWND listHwnd, int itemIndex)
-{
-    int baseHeight = 18;
-    if (listHwnd == 0 || itemIndex < 0 ||
-        (size_t)itemIndex >= WrappedMessageLines.size())
-        return baseHeight;
-
-    int availW = GetMessageListAvailWidth(listHwnd);
-    HDC hdc = GetDC(listHwnd);
-    HFONT bodyFont = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
-    HFONT headerFont = UiBoldFont ? UiBoldFont : bodyFont;
-
-    const TString& line = WrappedMessageLines[itemIndex];
-    int totalH = 0;
-    if (IsWm5OrLater())
+    int found = -1;
+    size_t i = 0;
+    for (i = 0; i < RowToMessageIndex.size(); ++i)
     {
-        size_t nlPos = line.find(TEXT('\n'));
-        if (nlPos != TString::npos)
-        {
-            totalH += MeasureSegmentHeight(hdc, headerFont, line.c_str(),
-                                           (int)nlPos, availW);
-            int bodyStart = (int)nlPos + 1;
-            int bodyLen = (int)line.size() - bodyStart;
-            if (bodyLen > 0)
-                totalH += MeasureSegmentHeight(hdc, bodyFont,
-                                               line.c_str() + bodyStart,
-                                               bodyLen, availW);
-        }
-        else
-        {
-            totalH = MeasureSegmentHeight(hdc, bodyFont, line.c_str(),
-                                          (int)line.size(), availW);
-        }
+        if (RowToMessageIndex[i] == msgIdx)
+            found = (int)i;
     }
-    else
-    {
-        int lineCount = CountTextLines(line);
-        int lineH = MeasureFontLineHeight(hdc, bodyFont);
-        totalH = lineCount * lineH;
-    }
-
-    if (hdc) ReleaseDC(listHwnd, hdc);
-
-    int h = totalH + 6;
-    if (h < baseHeight) h = baseHeight;
-    if (h > 480) h = 480;
-    return h;
-}
-
-static void RefreshWrappedMessageHeights()
-{
-    if (MessageList == 0 || !IsWindow(MessageList)) return;
-    bool wm5Plus = IsWm5OrLater();
-    int availW = GetMessageListAvailWidth(MessageList);
-    HFONT bodyFont = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
-
-    int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
-    for (int i = 0; i < count; ++i)
-    {
-        int dataIdx = (int)SendMessage(MessageList, LB_GETITEMDATA, (WPARAM)i, 0);
-        int targetIdx = (dataIdx >= 0) ? dataIdx : i;
-        if (!wm5Plus && targetIdx >= 0 && (size_t)targetIdx < Messages.size())
-        {
-            std::string rawLine = BuildMessageListLine(Messages[targetIdx]);
-            TString wideLine;
-            try { wideLine = Utf8ToWide(rawLine); }
-            catch (const std::string&) { wideLine = TEXT("(message)"); }
-            WrappedMessageLines[targetIdx] =
-                WrapTextToWidth(MessageList, bodyFont, wideLine, availW);
-        }
-        int h = ComputeWrappedMessageHeight(MessageList, targetIdx);
-        SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)i, (LPARAM)h);
-    }
-    InvalidateRect(MessageList, 0, TRUE);
-}
-
-static void DrawWrappedMessageItem(const DRAWITEMSTRUCT* dis)
-{
-    if (dis == 0 || dis->itemID == (UINT)-1) return;
-    int idx = (int)dis->itemData;
-    if (idx < 0 || (size_t)idx >= WrappedMessageLines.size())
-        idx = (int)dis->itemID;
-    if (idx < 0 || (size_t)idx >= WrappedMessageLines.size()) return;
-
-    bool selected = ((dis->itemState & ODS_SELECTED) != 0);
-    COLORREF bg = selected ? GetFocusedButtonBgColor() : GetBgColor();
-    COLORREF fg = selected
-        ? RGB(255, 255, 255)
-        : EnsureContrastingFg(GetFgColor(), bg);
-
-    HBRUSH hbr = CreateSolidBrush(bg);
-    FillRect(dis->hDC, &dis->rcItem, hbr);
-    DeleteObject(hbr);
-
-    SetBkMode(dis->hDC, TRANSPARENT);
-    SetTextColor(dis->hDC, fg);
-
-    HFONT bodyFont = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
-    HFONT headerFont = UiBoldFont ? UiBoldFont : bodyFont;
-    HFONT oldFont = (HFONT)SelectObject(dis->hDC, bodyFont);
-
-    RECT rcText = dis->rcItem;
-    rcText.left += 3;
-    rcText.right -= 3;
-    rcText.top += 2;
-    rcText.bottom -= 1;
-
-    const TString& line = WrappedMessageLines[idx];
-    if (IsWm5OrLater())
-    {
-        size_t nlPos = line.find(TEXT('\n'));
-        if (nlPos != TString::npos)
-        {
-            int availW = rcText.right - rcText.left;
-            if (availW < 20) availW = 20;
-
-            SelectObject(dis->hDC, headerFont);
-            COLORREF headerColor = selected
-                ? RGB(255, 255, 255)
-                : ((ThemeMode == THEME_BLACK) ? RGB(130, 185, 255)
-                    : (ThemeMode == THEME_DARK) ? RGB(145, 190, 255)
-                    : GetSysColor(COLOR_HIGHLIGHT));
-            SetTextColor(dis->hDC, headerColor);
-
-            RECT rcHeader = rcText;
-            DrawText(dis->hDC, line.c_str(), (int)nlPos, &rcHeader,
-                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-            int headerH = MeasureSegmentHeight(dis->hDC, headerFont, line.c_str(),
-                                               (int)nlPos, availW);
-
-            SelectObject(dis->hDC, bodyFont);
-            SetTextColor(dis->hDC, fg);
-            RECT rcBody = rcText;
-            rcBody.top += headerH;
-            int bodyStart = (int)nlPos + 1;
-            int bodyLen = (int)line.size() - bodyStart;
-            if (bodyLen > 0)
-            {
-                DrawText(dis->hDC, line.c_str() + bodyStart, bodyLen, &rcBody,
-                         DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-            }
-        }
-        else if (!line.empty())
-        {
-            DrawText(dis->hDC, line.c_str(), (int)line.size(), &rcText,
-                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-        }
-    }
-    else if (!line.empty())
-    {
-        DrawText(dis->hDC, line.c_str(), (int)line.size(), &rcText,
-                 DT_LEFT | DT_TOP | DT_NOPREFIX);
-    }
-
-    if (!selected)
-    {
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(65, 68, 74));
-        HPEN oldPen = (HPEN)SelectObject(dis->hDC, pen);
-        MoveToEx(dis->hDC, dis->rcItem.left + 2, dis->rcItem.bottom - 1, 0);
-        LineTo(dis->hDC, dis->rcItem.right - 2, dis->rcItem.bottom - 1);
-        SelectObject(dis->hDC, oldPen);
-        DeleteObject(pen);
-    }
-
-    SelectObject(dis->hDC, oldFont);
+    return found;
 }
 
 static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
@@ -1656,28 +1470,6 @@ static std::string BuildMessageListLine(const Message& msg)
     return line;
 }
 
-static std::string BuildStylizedMessageListLine(const Message& msg)
-{
-    std::string header = msg.author;
-    std::string timeStr = FormatSnowflakeTime(msg.id);
-    if (!timeStr.empty())
-        header += " " + timeStr;
-    if (!msg.replyToId.empty())
-    {
-        header += msg.replyAuthor.empty()
-            ? " | Reply"
-            : (" | Reply to " + msg.replyAuthor);
-    }
-    return header + "\n  " + FormatDisplayBody(msg);
-}
-
-static std::string FormatMessageListEntry(const Message& msg, bool wm5Plus)
-{
-    if (wm5Plus)
-        return BuildStylizedMessageListLine(msg);
-    return BuildMessageListLine(msg);
-}
-
 static std::string ExtractFirstUrlFromText(const std::string& text)
 {
     size_t pos = text.find("https://");
@@ -2037,36 +1829,36 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
         }
         else if (hwnd == MessageList)
         {
-            int total = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
+            int totalRows = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
             if (wParam == VK_UP)
             {
-                if (total > 0)
+                if (totalRows > 0)
                 {
-                    int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-                    if (cur < 0) cur = SelectedMessageIdx;
-                    if (cur <= 0 && !Messages.empty())
+                    int curRow = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+                    if (curRow < 0) curRow = totalRows - 1;
+                    if (curRow <= 0 && !Messages.empty())
                     {
                         HistoryPageOffset++;
                         StartLoadMessages("before", Messages.front().id, false);
                         return 0;
                     }
-                    if (cur < 0 || cur >= total) cur = total - 1;
-                    else if (cur > 0) --cur;
-                    SelectedMessageIdx = cur;
-                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
+                    if (curRow > 0) --curRow;
+                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)curRow, 0);
+                    if ((size_t)curRow < RowToMessageIndex.size())
+                        SelectedMessageIdx = RowToMessageIndex[curRow];
                 }
                 return 0;
             }
             if (wParam == VK_DOWN)
             {
-                if (total > 0)
+                if (totalRows > 0)
                 {
-                    int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-                    if (cur < 0) cur = SelectedMessageIdx;
-                    if (cur < 0) cur = total - 1;
-                    else if (cur + 1 < total) ++cur;
-                    SelectedMessageIdx = cur;
-                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
+                    int curRow = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+                    if (curRow < 0) curRow = totalRows - 1;
+                    else if (curRow + 1 < totalRows) ++curRow;
+                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)curRow, 0);
+                    if ((size_t)curRow < RowToMessageIndex.size())
+                        SelectedMessageIdx = RowToMessageIndex[curRow];
                 }
                 return 0;
             }
@@ -2284,7 +2076,12 @@ static void ForceFullScreenRedraw()
     EnsureTaskbarVisible(MainWindow);
     ApplyFontsToControls();
     Layout(MainWindow);
-    RefreshWrappedMessageHeights();
+    if (InChatView && !Messages.empty())
+    {
+        int newW = GetMessageListInnerWidth(MessageList);
+        if (newW != LastWrappedWidth)
+            PopulateMessageList(false);
+    }
     UpdateSoftkeys();
     RedrawWindow(MainWindow, 0, 0,
                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -2496,7 +2293,6 @@ static void ShowChat()
     ShowWindow(LogoutButton, SW_HIDE);
 
     Layout(MainWindow);
-    RefreshWrappedMessageHeights();
     UpdateSendControlsForSelectedChannel();
     UpdateSoftkeys();
     UpdateDefaultStatusLine();
@@ -2539,10 +2335,14 @@ static void SelectMessageById(const std::string& targetId)
         if (Messages[i].id == targetId)
         {
             SelectedMessageIdx = (int)i;
-            SendMessage(MessageList, LB_SETCURSEL, (WPARAM)i, 0);
-            int topIdx = (int)i - 1;
-            if (topIdx < 0) topIdx = 0;
-            SendMessage(MessageList, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
+            int row = FindFirstRowForMessage((int)i);
+            if (row >= 0)
+            {
+                SendMessage(MessageList, LB_SETCURSEL, (WPARAM)row, 0);
+                int topIdx = row - 1;
+                if (topIdx < 0) topIdx = 0;
+                SendMessage(MessageList, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
+            }
             SetStatus("Jumped to reply");
             return;
         }
@@ -2880,13 +2680,15 @@ static void PopulateMessageList(bool selectNewest,
                                 const std::string& focusMessageId)
 {
     if (MessageList == 0 || !IsWindow(MessageList)) return;
-    Layout(MainWindow);
+
+    SendMessage(MessageList, WM_SETREDRAW, FALSE, 0);
     SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
-    WrappedMessageLines.clear();
+    RowToMessageIndex.clear();
 
     if (Messages.empty())
     {
         SelectedMessageIdx = -1;
+        SendMessage(MessageList, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(MessageList, 0, TRUE);
         return;
     }
@@ -2899,31 +2701,37 @@ static void PopulateMessageList(bool selectNewest,
         SelectedMessageIdx = (int)Messages.size() - 1;
     }
 
-    bool wm5Plus = IsWm5OrLater();
-    int availW = GetMessageListAvailWidth(MessageList);
-    HFONT bodyFont = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
+    int availW = GetMessageListInnerWidth(MessageList);
+    LastWrappedWidth = availW;
 
+    HDC hdc = GetDC(MessageList);
+    HFONT font = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
+    HFONT oldFont = (hdc != 0 && font != 0) ? (HFONT)SelectObject(hdc, font) : 0;
+
+    std::vector<TString> rows;
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
     {
-        std::string line = FormatMessageListEntry(Messages[idx], wm5Plus);
+        std::string line = BuildMessageListLine(Messages[idx]);
         TString wideLine;
         try { wideLine = Utf8ToWide(line); }
         catch (const std::string&) { wideLine = TEXT("(message)"); }
 
-        if (!wm5Plus)
-            wideLine = WrapTextToWidth(MessageList, bodyFont, wideLine, availW);
-
-        WrappedMessageLines.push_back(wideLine);
-
-        int itemPos = (int)SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)idx);
-        if (itemPos >= 0)
+        SplitWideTextIntoWrappedRows(hdc, wideLine, availW, rows);
+        size_t r = 0;
+        for (r = 0; r < rows.size(); ++r)
         {
-            SendMessage(MessageList, LB_SETITEMDATA, (WPARAM)itemPos, (LPARAM)idx);
-            int h = ComputeWrappedMessageHeight(MessageList, (int)idx);
-            SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)itemPos, (LPARAM)h);
+            SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)rows[r].c_str());
+            RowToMessageIndex.push_back((int)idx);
         }
     }
+
+    if (oldFont != 0 && hdc != 0)
+        SelectObject(hdc, oldFont);
+    if (hdc != 0)
+        ReleaseDC(MessageList, hdc);
+
+    SendMessage(MessageList, WM_SETREDRAW, TRUE, 0);
 
     if (!focusMessageId.empty())
     {
@@ -2932,19 +2740,24 @@ static void PopulateMessageList(bool selectNewest,
         return;
     }
 
-    int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
-    if (count > 0)
+    int totalRows = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
+    if (totalRows > 0)
     {
-        int target = SelectedMessageIdx;
-        if (target < 0 || target >= count) target = count - 1;
-        SendMessage(MessageList, LB_SETCURSEL, (WPARAM)target, 0);
+        int targetRow = selectNewest
+            ? (totalRows - 1)
+            : FindLastRowForMessage(SelectedMessageIdx);
+        if (targetRow < 0 || targetRow >= totalRows)
+            targetRow = totalRows - 1;
+
+        SendMessage(MessageList, LB_SETCURSEL, (WPARAM)targetRow, 0);
         if (selectNewest)
         {
-            int topIdx = count - 3;
+            int topIdx = totalRows - 5;
             if (topIdx < 0) topIdx = 0;
             SendMessage(MessageList, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
         }
-        SelectedMessageIdx = target;
+        if ((size_t)targetRow < RowToMessageIndex.size())
+            SelectedMessageIdx = RowToMessageIndex[targetRow];
     }
     InvalidateRect(MessageList, 0, TRUE);
 }
@@ -3460,7 +3273,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
         UpdatingLists = true;
         Channels = res->channels;
         Messages.clear();
-        WrappedMessageLines.clear();
+        RowToMessageIndex.clear();
         LastSeenMessageId.erase();
         SelectedChannel = -1;
         SelectedMessageIdx = -1;
@@ -3595,7 +3408,7 @@ static void StartLoadChannels(int guildIndex)
     SelectedGuild = guildIndex;
     Channels.clear();
     Messages.clear();
-    WrappedMessageLines.clear();
+    RowToMessageIndex.clear();
     LastSeenMessageId.erase();
     SelectedChannel = -1;
     SelectedMessageIdx = -1;
@@ -3749,13 +3562,12 @@ static void ShowAbout()
     DetectedOsInfo os = DetectDeviceOsInfo();
     char verBuf[160];
     sprintf(verBuf,
-            "\r\nDetected OS: %s\r\nVersion: %lu.%lu (Build %lu)\r\nPlatform: %s\r\nMode: %s",
+            "\r\nDetected OS: %s\r\nVersion: %lu.%lu (Build %lu)\r\nPlatform: %s",
             os.friendlyName.c_str(),
             (unsigned long)os.major,
             (unsigned long)os.minor,
             (unsigned long)os.build,
-            os.platformType.c_str(),
-            os.isWm5OrLater ? "WM5.0+ Stylized" : "Pre-WM5.0 Standard");
+            os.platformType.c_str());
 
     std::string aboutUtf8 = std::string("Discofi Native ") + DISCOFI_APP_VERSION_A +
                            "\r\nBuilt: " __DATE__ +
@@ -4045,7 +3857,7 @@ static void Logout()
         LastSeenMessageId.erase();
         HistoryPageOffset = 0;
         Messages.clear();
-        WrappedMessageLines.clear();
+        RowToMessageIndex.clear();
         Channels.clear();
         Guilds.clear();
         SelectedChannel = -1;
@@ -4188,8 +4000,8 @@ static void CreateControls(HWND window)
     OlderButton = AddControl(TEXT("BUTTON"), TEXT("Older"),
                            BS_PUSHBUTTON | WS_TABSTOP, ID_OLDER, window);
     MessageList = AddControl(TEXT("LISTBOX"), TEXT(""),
-                           LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWVARIABLE |
-                           WS_VSCROLL | WS_BORDER | WS_TABSTOP, ID_MESSAGES, window);
+                           LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP,
+                           ID_MESSAGES, window);
     MessageEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER |
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
     NewerButton = AddControl(TEXT("BUTTON"), TEXT("Newer"), BS_PUSHBUTTON,
@@ -4273,25 +4085,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         HandleAsyncDone((AsyncJobResult*)lParam);
         return 0;
 
-    case WM_MEASUREITEM:
-        if (wParam == ID_MESSAGES && lParam != 0)
-        {
-            MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
-            int idx = (int)mis->itemData;
-            if (idx < 0 || (size_t)idx >= WrappedMessageLines.size())
-                idx = (int)mis->itemID;
-            mis->itemHeight = (UINT)ComputeWrappedMessageHeight(
-                MessageList, idx);
-            return TRUE;
-        }
-        break;
-
     case WM_DRAWITEM:
-        if (wParam == ID_MESSAGES && lParam != 0)
-        {
-            DrawWrappedMessageItem((const DRAWITEMSTRUCT*)lParam);
-            return TRUE;
-        }
         if (wParam == ID_IMPORT_TOKEN || wParam == ID_LOGIN ||
             wParam == ID_SEND || wParam == ID_REPLY ||
             wParam == ID_EDIT || wParam == ID_DELETE)
@@ -4356,7 +4150,12 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (ProxyEdit != 0)
         {
             Layout(window);
-            RefreshWrappedMessageHeights();
+            if (InChatView && !Messages.empty())
+            {
+                int newW = GetMessageListInnerWidth(MessageList);
+                if (newW != LastWrappedWidth)
+                    PopulateMessageList(false);
+            }
         }
         return 0;
 
@@ -4392,9 +4191,9 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         {
             if (HIWORD(wParam) == LBN_SELCHANGE || HIWORD(wParam) == LBN_SETFOCUS)
             {
-                int sel = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-                if (sel >= 0 && (size_t)sel < Messages.size())
-                    SelectedMessageIdx = sel;
+                int selRow = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+                if (selRow >= 0 && (size_t)selRow < RowToMessageIndex.size())
+                    SelectedMessageIdx = RowToMessageIndex[selRow];
                 return 0;
             }
         }
