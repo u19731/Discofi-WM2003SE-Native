@@ -1282,7 +1282,8 @@ static std::string ResolveMentionTag(const std::string& rawTag,
     return rawTag;
 }
 
-static std::string FormatDisplayBody(const Message& msg)
+// Basic (non-WM5.0+) body formatting matching your old main.cpp
+static std::string FormatDisplayBodyBasic(const Message& msg)
 {
     std::string out;
     const std::string& src = msg.content;
@@ -1409,7 +1410,8 @@ static std::string FormatDisplayBody(const Message& msg)
     return out;
 }
 
-static std::string BuildMessageListLine(const Message& msg)
+// Basic (non-WM5.0+) message line matching your old main.cpp
+static std::string BuildMessageListLineBasic(const Message& msg)
 {
     std::string line = msg.author;
     std::string timeStr = FormatSnowflakeTime(msg.id);
@@ -1421,30 +1423,31 @@ static std::string BuildMessageListLine(const Message& msg)
             ? " [Reply]"
             : (" [->" + msg.replyAuthor + "]");
     }
-    line += ": " + FormatDisplayBody(msg);
+    line += ": " + FormatDisplayBodyBasic(msg);
     return line;
 }
 
+// Stylized WM5.0+ message line: username above message text, no [] around username, no @ before time
 static std::string BuildStylizedMessageListLine(const Message& msg)
 {
-    std::string header = "[" + msg.author + "]";
+    std::string header = msg.author;
     std::string timeStr = FormatSnowflakeTime(msg.id);
     if (!timeStr.empty())
-        header += " @ " + timeStr;
+        header += " " + timeStr;
     if (!msg.replyToId.empty())
     {
         header += msg.replyAuthor.empty()
             ? " | Reply"
             : (" | Reply to @" + msg.replyAuthor);
     }
-    return header + "\n  " + FormatDisplayBody(msg);
+    return header + "\n  " + FormatDisplayBodyBasic(msg);
 }
 
 static std::string FormatMessageListEntry(const Message& msg)
 {
     if (IsWindowsMobile5OrLater())
         return BuildStylizedMessageListLine(msg);
-    return BuildMessageListLine(msg);
+    return BuildMessageListLineBasic(msg);
 }
 
 static std::string ExtractFirstUrlFromText(const std::string& text)
@@ -1884,6 +1887,15 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
     {
         if (InterceptSoftkey(wParam))
             return 0;
+        if (wParam == VK_BACK)
+        {
+            if (hwnd == ProxyEdit && OrigProxyEditProc)
+                return CallWindowProc(OrigProxyEditProc, hwnd, msg, wParam, lParam);
+            if (hwnd == TokenEdit && OrigTokenEditProc)
+                return CallWindowProc(OrigTokenEditProc, hwnd, msg, wParam, lParam);
+            if (hwnd == MessageEdit && OrigMessageEditProc)
+                return CallWindowProc(OrigMessageEditProc, hwnd, msg, wParam, lParam);
+        }
         if (wParam == VK_UP)
         {
             CycleFocus(TRUE);
@@ -1894,7 +1906,13 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
             CycleFocus(FALSE);
             return 0;
         }
+        if (wParam == VK_RETURN)
+        {
+            return 0;
+        }
     }
+    if (msg == WM_CHAR && wParam == VK_RETURN)
+        return 0;
 
     if (hwnd == ProxyEdit && OrigProxyEditProc)
         return CallWindowProc(OrigProxyEditProc, hwnd, msg, wParam, lParam);
@@ -2124,7 +2142,13 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
         return true;
     }
 
-    if (key == VK_RETURN || key == VK_SPACE)
+    if (key == VK_BACK && IsEditControl(focused))
+        return false;
+
+    if (key == VK_RETURN && IsEditControl(focused))
+        return true;
+
+    if (key == VK_SPACE)
     {
         if (IsButtonControl(focused))
         {
@@ -2133,8 +2157,6 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
                 SendMessage(focused, BM_CLICK, 0, 0);
             return true;
         }
-        if (IsEditControl(focused))
-            return false;
     }
 
     if (key == VK_UP)
