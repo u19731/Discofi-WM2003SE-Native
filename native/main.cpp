@@ -26,6 +26,9 @@ type_info::~type_info() {}
 #ifndef LBS_OWNERDRAWFIXED
 #define LBS_OWNERDRAWFIXED 0x0010L
 #endif
+#ifndef LBS_NOINTEGRALHEIGHT
+#define LBS_NOINTEGRALHEIGHT 0x0100L
+#endif
 #ifndef VK_TSOFT1
 #define VK_TSOFT1 0x70
 #endif
@@ -347,7 +350,7 @@ static void Logout();
 static void PromptQuit();
 static void UpdateSoftkeys();
 static void ForceFullScreenRedraw();
-static void UpdateButtonCursorHighlight(HWND focused);
+static void RefreshActionButtonFocusVisuals();
 static void CycleFocus(BOOL previous);
 static void OnLeftSoftkey();
 static void OnRightSoftkey();
@@ -419,6 +422,20 @@ static COLORREF GetReadableListBgColor(bool selected)
         return GetSysColor(COLOR_HIGHLIGHT);
     }
     return GetBgColor();
+}
+
+static COLORREF GetFocusedButtonBgColor()
+{
+    if (ThemeMode == THEME_BLACK) return RGB(45, 92, 175);
+    if (ThemeMode == THEME_DARK)  return RGB(68, 112, 205);
+    return GetSysColor(COLOR_HIGHLIGHT);
+}
+
+static COLORREF GetFocusedButtonBorderColor()
+{
+    if (ThemeMode == THEME_BLACK) return RGB(180, 215, 255);
+    if (ThemeMode == THEME_DARK)  return RGB(175, 205, 255);
+    return RGB(0, 0, 0);
 }
 
 static void RecreateUiResources()
@@ -665,7 +682,9 @@ static bool HasValidTokenPrefix(const std::string& token)
 
 static TString ReadControl(HWND control)
 {
+    if (control == 0) return TString();
     int length = GetWindowTextLength(control);
+    if (length <= 0) return TString();
     TString value(length + 1, TEXT('\0'));
     GetWindowText(control, &value[0], length + 1);
     value.resize(length);
@@ -687,13 +706,14 @@ static HWND AddControl(const TCHAR* type, const TCHAR* text, DWORD style,
 
 static void SetStatus(const std::string& value)
 {
-    if (StatusText != 0)
+    if (StatusText != 0 && IsWindow(StatusText))
     {
         try
         {
             TString wide(Utf8ToWide(value));
             SetWindowText(StatusText, wide.c_str());
-            InvalidateRect(StatusText, 0, TRUE);
+            RedrawWindow(StatusText, 0, 0,
+                         RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
         }
         catch (const std::string&) {}
     }
@@ -711,18 +731,87 @@ static void UpdateDefaultStatusLine()
     SetStatus(status);
 }
 
-static void UpdateButtonCursorHighlight(HWND focused)
+static void RefreshActionButtonFocusVisuals()
 {
-    if (ImportTokenButton != 0)
+    HWND btns[] = {
+        ImportTokenButton, LoginButton, SendButton,
+        ReplyButton, EditButton, DeleteButton
+    };
+    int count = sizeof(btns) / sizeof(btns[0]);
+    for (int i = 0; i < count; ++i)
     {
-        SetWindowText(ImportTokenButton,
-                      focused == ImportTokenButton ? TEXT("> token.txt") : TEXT("token.txt"));
+        if (btns[i] != 0 && IsWindow(btns[i]))
+            InvalidateRect(btns[i], 0, TRUE);
     }
-    if (LoginButton != 0)
+}
+
+static void DrawActionButton(const DRAWITEMSTRUCT* dis)
+{
+    if (dis == 0 || dis->hwndItem == 0) return;
+
+    HWND focused = GetFocus();
+    bool hasFocus = (focused == dis->hwndItem) ||
+                    ((dis->itemState & ODS_FOCUS) != 0);
+    bool pressed = ((dis->itemState & ODS_SELECTED) != 0);
+
+    COLORREF bg = hasFocus ? GetFocusedButtonBgColor() : GetSurfaceColor();
+    COLORREF fg = hasFocus
+        ? RGB(255, 255, 255)
+        : EnsureContrastingFg(
+            (ThemeMode == THEME_SYSTEM) ? GetSysColor(COLOR_BTNTEXT) : GetFgColor(),
+            bg);
+    COLORREF border = hasFocus
+        ? GetFocusedButtonBorderColor()
+        : ((ThemeMode == THEME_SYSTEM) ? GetSysColor(COLOR_BTNSHADOW) : RGB(100, 105, 115));
+
+    if (pressed)
     {
-        SetWindowText(LoginButton,
-                      focused == LoginButton ? TEXT("> Sign In") : TEXT("Sign In"));
+        bg = RGB(30, 65, 130);
+        fg = RGB(255, 255, 255);
+        border = RGB(255, 255, 255);
     }
+
+    HBRUSH hbr = CreateSolidBrush(bg);
+    FillRect(dis->hDC, &dis->rcItem, hbr);
+    DeleteObject(hbr);
+
+    HPEN pen = CreatePen(PS_SOLID, hasFocus ? 2 : 1, border);
+    HPEN oldPen = (HPEN)SelectObject(dis->hDC, pen);
+    HBRUSH oldBrush = (HBRUSH)SelectObject(dis->hDC, GetStockObject(NULL_BRUSH));
+    Rectangle(dis->hDC, dis->rcItem.left, dis->rcItem.top,
+              dis->rcItem.right, dis->rcItem.bottom);
+    SelectObject(dis->hDC, oldBrush);
+    SelectObject(dis->hDC, oldPen);
+    DeleteObject(pen);
+
+    TCHAR label[64];
+    label[0] = 0;
+    GetWindowText(dis->hwndItem, label, 64);
+
+    TString textToDraw;
+    if (hasFocus && label[0] != 0)
+    {
+        textToDraw = TString(TEXT(">")) + label;
+    }
+    else
+    {
+        textToDraw = label;
+    }
+
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, fg);
+    HFONT prevFont = (HFONT)SelectObject(
+        dis->hDC,
+        hasFocus
+            ? (UiBoldFont ? UiBoldFont : (HFONT)GetStockObject(SYSTEM_FONT))
+            : (UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT)));
+
+    RECT rcText = dis->rcItem;
+    InflateRect(&rcText, -2, -1);
+    DrawText(dis->hDC, textToDraw.c_str(), (int)textToDraw.size(), &rcText,
+             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    SelectObject(dis->hDC, prevFont);
 }
 
 static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
@@ -992,6 +1081,7 @@ static void UpdateSendControlsForSelectedChannel()
         SetWindowText(SendButton, allowed ? TEXT("Send") : TEXT("Locked"));
     if (ReplyButton != 0)
         SetWindowText(ReplyButton, allowed ? TEXT("Reply") : TEXT("Locked"));
+    RefreshActionButtonFocusVisuals();
 }
 
 static std::string ResolveMentionTag(const std::string& rawTag,
@@ -1172,11 +1262,13 @@ static std::string BuildMessageHeaderLine(const Message& msg)
 
 static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
 {
-    if (dis == 0 || dis->itemID < 0 || (size_t)dis->itemID >= Messages.size())
+    if (dis == 0 || dis->hDC == 0 || dis->itemID == (UINT)-1 ||
+        dis->itemID >= Messages.size())
         return;
 
     const Message& msg = Messages[dis->itemID];
-    bool selected = (dis->itemState & ODS_SELECTED) != 0;
+    bool selected = ((dis->itemState & ODS_SELECTED) != 0) ||
+                    ((int)dis->itemID == SelectedMessageIdx);
 
     COLORREF bg = GetReadableListBgColor(selected);
     SetBkMode(dis->hDC, OPAQUE);
@@ -1197,7 +1289,8 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
 
     std::string header = BuildMessageHeaderLine(msg);
     SetTextColor(dis->hDC, EnsureContrastingFg(GetAccentColor(selected), bg));
-    RECT hdrRect = {left, top, right, top + 13};
+    RECT hdrRect = {left, top, right, top + 14};
+    if (hdrRect.bottom > bottom) hdrRect.bottom = bottom;
     try
     {
         TString wideHdr = Utf8ToWide(header);
@@ -1208,7 +1301,7 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
 
     SelectObject(dis->hDC, UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT));
     SetTextColor(dis->hDC, EnsureContrastingFg(GetReadableListFgColor(selected), bg));
-    RECT bodyRect = {left, top + 13, right, bottom};
+    RECT bodyRect = {left, top + 14, right, bottom};
     if (bodyRect.bottom > bodyRect.top)
     {
         std::string body = FormatDisplayBody(msg);
@@ -1524,8 +1617,8 @@ static void OnChannelSelectionChanged()
 static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
                                            WPARAM wParam, LPARAM lParam)
 {
-    if (msg == WM_SETFOCUS)
-        UpdateButtonCursorHighlight(hwnd);
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
+        RefreshActionButtonFocusVisuals();
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
     {
         if (InterceptSoftkey(wParam))
@@ -1554,6 +1647,20 @@ static LRESULT CALLBACK ButtonSubclassProc(HWND hwnd, UINT msg,
 static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                                          WPARAM wParam, LPARAM lParam)
 {
+    if (hwnd == MessageList && msg == WM_LBUTTONDOWN)
+    {
+        int x = (short)LOWORD(lParam);
+        int y = (short)HIWORD(lParam);
+        LRESULT hit = SendMessage(MessageList, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y));
+        int idx = (int)LOWORD(hit);
+        if (HIWORD(hit) == 0 && idx >= 0 && (size_t)idx < Messages.size())
+        {
+            SelectedMessageIdx = idx;
+            SendMessage(MessageList, LB_SETCURSEL, (WPARAM)idx, 0);
+            InvalidateRect(MessageList, 0, TRUE);
+        }
+    }
+
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
     {
         if (InterceptSoftkey(wParam))
@@ -1589,6 +1696,7 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                 if (total > 0)
                 {
                     int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+                    if (cur < 0) cur = SelectedMessageIdx;
                     if (cur <= 0 && !Messages.empty())
                     {
                         HistoryPageOffset++;
@@ -1597,8 +1705,9 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                     }
                     if (cur < 0 || cur >= total) cur = total - 1;
                     else if (cur > 0) --cur;
-                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
                     SelectedMessageIdx = cur;
+                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
+                    InvalidateRect(MessageList, 0, TRUE);
                 }
                 return 0;
             }
@@ -1607,10 +1716,12 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                 if (total > 0)
                 {
                     int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+                    if (cur < 0) cur = SelectedMessageIdx;
                     if (cur < 0) cur = total - 1;
                     else if (cur + 1 < total) ++cur;
-                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
                     SelectedMessageIdx = cur;
+                    SendMessage(MessageList, LB_SETCURSEL, (WPARAM)cur, 0);
+                    InvalidateRect(MessageList, 0, TRUE);
                 }
                 return 0;
             }
@@ -1653,8 +1764,8 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
 static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
                                          WPARAM wParam, LPARAM lParam)
 {
-    if (msg == WM_SETFOCUS)
-        UpdateButtonCursorHighlight(hwnd);
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
+        RefreshActionButtonFocusVisuals();
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
     {
         if (InterceptSoftkey(wParam))
@@ -1892,7 +2003,7 @@ static void CycleFocus(BOOL previous)
         nextIdx = (found + 1) % n;
 
     SetFocus(order[nextIdx]);
-    UpdateButtonCursorHighlight(order[nextIdx]);
+    RefreshActionButtonFocusVisuals();
 }
 
 static bool HandleSmartphoneKeyDown(WPARAM key)
@@ -1993,9 +2104,9 @@ static void ShowLogin()
 
     Layout(MainWindow);
     UpdateSoftkeys();
-    UpdateButtonCursorHighlight(ProxyEdit);
     SetStatus("Proxy: " + ResolveEffectiveProxy());
     if (ProxyEdit) SetFocus(ProxyEdit);
+    RefreshActionButtonFocusVisuals();
 }
 
 static void ShowChat()
@@ -2030,6 +2141,7 @@ static void ShowChat()
     UpdateSoftkeys();
     UpdateDefaultStatusLine();
     if (GuildList) SetFocus(GuildList);
+    RefreshActionButtonFocusVisuals();
 }
 
 static void AddComboItem(HWND combo, const std::string& value)
@@ -2407,7 +2519,7 @@ static void ShowMentionPickerDialog()
 static void PopulateMessageList(bool selectNewest,
                                 const std::string& focusMessageId)
 {
-    if (MessageList == 0) return;
+    if (MessageList == 0 || !IsWindow(MessageList)) return;
     Layout(MainWindow);
     SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
 
@@ -3324,6 +3436,8 @@ static void Login()
 {
     try
     {
+        SetStatus("Attempting sign in...");
+
         CurrentProxy = TrimProxyUrl(WideToUtf8(ReadControl(ProxyEdit)));
         CurrentToken = TrimAndCapToken(WideToUtf8(ReadControl(TokenEdit)));
         if (CurrentProxy.empty())
@@ -3345,7 +3459,7 @@ static void Login()
         SetWindowText(ProxyEdit, wideProxy.c_str());
         SetWindowText(TokenEdit, wideToken.c_str());
 
-        SetStatus("Connecting...");
+        SetStatus("Attempting sign in...");
         JsonValue me = DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me");
         CurrentUserId = JsonString(me, "id", "");
         LoggedInUsername = FetchLoggedInUserLabel(me);
@@ -3515,6 +3629,7 @@ static void PromptQuit()
 
 static void Layout(HWND window)
 {
+    if (window == 0 || !IsWindow(window)) return;
     RECT client;
     GetClientRect(window, &client);
     int width = client.right - client.left;
@@ -3529,7 +3644,7 @@ static void Layout(HWND window)
     {
         int labelH = 14;
         int editH = 18;
-        int btnH = 18;
+        int btnH = 20;
         int btnW = (innerW - 2) / 2;
         int y = 2;
 
@@ -3554,7 +3669,7 @@ static void Layout(HWND window)
     int comboH = 18;
     int dropH = 110;
     int statusH = 14;
-    int btnH = 16;
+    int btnH = 18;
     int editH = 18;
     int gap = 2;
 
@@ -3616,10 +3731,10 @@ static void CreateControls(HWND window)
     TokenEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER | ES_AUTOHSCROLL |
                            ES_PASSWORD | WS_TABSTOP, ID_TOKEN, window);
     ImportTokenButton = AddControl(TEXT("BUTTON"), TEXT("token.txt"),
-                                   BS_PUSHBUTTON | WS_TABSTOP,
+                                   BS_OWNERDRAW | WS_TABSTOP,
                                    ID_IMPORT_TOKEN, window);
     LoginButton = AddControl(TEXT("BUTTON"), TEXT("Sign In"),
-                           BS_PUSHBUTTON | WS_TABSTOP, ID_LOGIN, window);
+                           BS_OWNERDRAW | WS_TABSTOP, ID_LOGIN, window);
     StatusText = AddControl(TEXT("STATIC"), TEXT(""), SS_LEFT, ID_STATUS, window);
     GuildList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
                           WS_VSCROLL | WS_TABSTOP, ID_GUILDS, window);
@@ -3628,7 +3743,7 @@ static void CreateControls(HWND window)
     OlderButton = AddControl(TEXT("BUTTON"), TEXT("Older"),
                            BS_PUSHBUTTON | WS_TABSTOP, ID_OLDER, window);
     MessageList = AddControl(TEXT("LISTBOX"), TEXT(""),
-                           LBS_NOTIFY | LBS_OWNERDRAWFIXED |
+                           LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT |
                            WS_VSCROLL | WS_BORDER | WS_TABSTOP, ID_MESSAGES, window);
     MessageEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER |
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
@@ -3638,15 +3753,15 @@ static void CreateControls(HWND window)
                               WS_TABSTOP, ID_REFRESH, window);
     TypingButton = AddControl(TEXT("BUTTON"), TEXT("Typ"), BS_PUSHBUTTON,
                               ID_TYPING, window);
-    SendButton = AddControl(TEXT("BUTTON"), TEXT("Send"), BS_PUSHBUTTON |
+    SendButton = AddControl(TEXT("BUTTON"), TEXT("Send"), BS_OWNERDRAW |
                            WS_TABSTOP, ID_SEND, window);
-    ReplyButton = AddControl(TEXT("BUTTON"), TEXT("Reply"), BS_PUSHBUTTON |
+    ReplyButton = AddControl(TEXT("BUTTON"), TEXT("Reply"), BS_OWNERDRAW |
                             WS_TABSTOP, ID_REPLY, window);
     PingButton = AddControl(TEXT("BUTTON"), TEXT("P:On"), BS_PUSHBUTTON,
                            ID_PING, window);
-    EditButton = AddControl(TEXT("BUTTON"), TEXT("Edit"), BS_PUSHBUTTON |
+    EditButton = AddControl(TEXT("BUTTON"), TEXT("Edit"), BS_OWNERDRAW |
                            WS_TABSTOP, ID_EDIT, window);
-    DeleteButton = AddControl(TEXT("BUTTON"), TEXT("Del"), BS_PUSHBUTTON |
+    DeleteButton = AddControl(TEXT("BUTTON"), TEXT("Del"), BS_OWNERDRAW |
                              WS_TABSTOP, ID_DELETE, window);
     LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON,
                              ID_LOGOUT, window);
@@ -3655,8 +3770,6 @@ static void CreateControls(HWND window)
 
     AttachButtonSubclass(ImportTokenButton);
     AttachButtonSubclass(LoginButton);
-    AttachButtonSubclass(OlderButton);
-    AttachButtonSubclass(RefreshButton);
     AttachButtonSubclass(SendButton);
     AttachButtonSubclass(ReplyButton);
     AttachButtonSubclass(EditButton);
@@ -3719,7 +3832,8 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (wParam == ID_MESSAGES)
         {
             MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
-            mis->itemHeight = MessageRowHeight;
+            if (mis != 0)
+                mis->itemHeight = MessageRowHeight;
             return TRUE;
         }
         break;
@@ -3728,6 +3842,13 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (wParam == ID_MESSAGES)
         {
             DrawFormattedMessageItem((const DRAWITEMSTRUCT*)lParam);
+            return TRUE;
+        }
+        if (wParam == ID_IMPORT_TOKEN || wParam == ID_LOGIN ||
+            wParam == ID_SEND || wParam == ID_REPLY ||
+            wParam == ID_EDIT || wParam == ID_DELETE)
+        {
+            DrawActionButton((const DRAWITEMSTRUCT*)lParam);
             return TRUE;
         }
         break;
@@ -3813,10 +3934,18 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
                 OnChannelSelectionChanged();
             return 0;
         }
-        if (LOWORD(wParam) == ID_MESSAGES && HIWORD(wParam) == LBN_SELCHANGE)
+        if (LOWORD(wParam) == ID_MESSAGES)
         {
-            SelectedMessageIdx = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
-            return 0;
+            if (HIWORD(wParam) == LBN_SELCHANGE || HIWORD(wParam) == LBN_SETFOCUS)
+            {
+                int sel = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
+                if (sel >= 0 && (size_t)sel < Messages.size())
+                {
+                    SelectedMessageIdx = sel;
+                    InvalidateRect(MessageList, 0, TRUE);
+                }
+                return 0;
+            }
         }
         return 0;
 
