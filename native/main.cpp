@@ -106,6 +106,18 @@ struct AttachmentInfo
     std::string sizeStr;
 };
 
+struct EmbedInfo
+{
+    std::string title;
+    std::string description;
+};
+
+struct ReactionInfo
+{
+    std::string label;
+    int count;
+};
+
 struct MentionEntry
 {
     std::string id;
@@ -122,6 +134,8 @@ struct Message
     std::string replyAuthor;
     bool edited;
     std::vector<AttachmentInfo> attachments;
+    std::vector<EmbedInfo> embeds;
+    std::vector<ReactionInfo> reactions;
     std::vector<MentionEntry> mentions;
 };
 
@@ -348,6 +362,14 @@ static COLORREF GetSurfaceColor()
     if (ThemeMode == THEME_BLACK) return RGB(10, 10, 12);
     if (ThemeMode == THEME_DARK) return RGB(43, 45, 49);
     return GetSysColor(COLOR_BTNFACE);
+}
+
+static COLORREF GetEmbedBgColor(bool selected)
+{
+    if (selected) return GetSysColor(COLOR_HIGHLIGHT);
+    if (ThemeMode == THEME_BLACK) return RGB(20, 20, 24);
+    if (ThemeMode == THEME_DARK) return RGB(54, 57, 63);
+    return RGB(235, 237, 240);
 }
 
 static COLORREF GetFgColor()
@@ -691,6 +713,13 @@ static std::string JsonString(const JsonValue& object, const char* field,
            value.GetType() == JsonValue::Number ? value.AsString() : fallback;
 }
 
+static int JsonInt(const JsonValue& object, const char* field, int fallback)
+{
+    std::string s = JsonString(object, field, "");
+    if (s.empty()) return fallback;
+    return atoi(s.c_str());
+}
+
 static void EvaluateChannelSendPermission(const JsonValue& item,
                                          const std::string& guildId,
                                          Channel& outChannel)
@@ -829,6 +858,42 @@ static void AppendRun(std::vector<FormattedRun>& out, const std::string& txt,
     r.link = link;
     r.subtext = subtext;
     out.push_back(r);
+}
+
+static std::string BuildReactionsSummary(const Message& msg)
+{
+    if (msg.reactions.empty()) return "";
+    std::string out = "  [";
+    size_t i = 0;
+    for (i = 0; i < msg.reactions.size(); ++i)
+    {
+        if (i > 0) out += " ";
+        char buf[64];
+        sprintf(buf, "%s %d", msg.reactions[i].label.c_str(), msg.reactions[i].count);
+        out += buf;
+    }
+    out += "]";
+    return out;
+}
+
+static std::string BuildEmbedsSummary(const Message& msg)
+{
+    if (msg.embeds.empty()) return "";
+    std::string out;
+    size_t i = 0;
+    for (i = 0; i < msg.embeds.size(); ++i)
+    {
+        const EmbedInfo& e = msg.embeds[i];
+        out += "\r\n  | ";
+        if (!e.title.empty())
+        {
+            out += e.title;
+            if (!e.description.empty()) out += ": ";
+        }
+        if (!e.description.empty())
+            out += e.description;
+    }
+    return out;
 }
 
 static std::vector<FormattedRun> ParseMessageRuns(const Message& msg)
@@ -976,6 +1041,14 @@ static std::vector<FormattedRun> ParseMessageRuns(const Message& msg)
     if (msg.edited)
         AppendRun(runs, " (edited)", false, true, false, false, true);
 
+    std::string embText = BuildEmbedsSummary(msg);
+    if (!embText.empty())
+        AppendRun(runs, embText, false, false, false, false, true);
+
+    std::string rxText = BuildReactionsSummary(msg);
+    if (!rxText.empty())
+        AppendRun(runs, rxText, true, false, false, true, false);
+
     return runs;
 }
 
@@ -998,8 +1071,10 @@ static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
     DrawText(hdc, wide.c_str(), (int)wide.size(), &rc,
              DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
     int h = (rc.bottom - rc.top) + 4;
+    if (!msg.embeds.empty()) h += 4;
+    if (!msg.reactions.empty()) h += 3;
     if (h < 15) h = 15;
-    if (h > 96) h = 96;
+    if (h > 128) h = 128;
     return h;
 }
 
@@ -1017,6 +1092,21 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
     HBRUSH hbr = CreateSolidBrush(bg);
     FillRect(dis->hDC, &dis->rcItem, hbr);
     DeleteObject(hbr);
+
+    if (!msg.embeds.empty())
+    {
+        RECT embRect = dis->rcItem;
+        embRect.left += 4;
+        embRect.right -= 4;
+        embRect.bottom -= 2;
+        if (embRect.bottom - embRect.top > 14)
+        {
+            embRect.top += 12;
+            HBRUSH embBrush = CreateSolidBrush(GetEmbedBgColor(selected));
+            FillRect(dis->hDC, &embRect, embBrush);
+            DeleteObject(embBrush);
+        }
+    }
 
     HFONT baseFont = (HFONT)GetStockObject(SYSTEM_FONT);
     LOGFONT lf;
@@ -2299,6 +2389,40 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                             info.url = JsonString(attObj, "url", "");
                             info.sizeStr = JsonString(attObj, "size", "");
                             msg.attachments.push_back(info);
+                        }
+                    }
+
+                    const JsonValue& embedsArr = item.Get("embeds");
+                    if (embedsArr.GetType() == JsonValue::Array)
+                    {
+                        int eIdx = 0;
+                        for (eIdx = 0; eIdx < embedsArr.Count(); ++eIdx)
+                        {
+                            const JsonValue& eObj = embedsArr.At(eIdx);
+                            EmbedInfo emb;
+                            emb.title = JsonString(eObj, "title", "");
+                            emb.description = JsonString(eObj, "description", "");
+                            if (!emb.title.empty() || !emb.description.empty())
+                                msg.embeds.push_back(emb);
+                        }
+                    }
+
+                    const JsonValue& rxArr = item.Get("reactions");
+                    if (rxArr.GetType() == JsonValue::Array)
+                    {
+                        int rIdx = 0;
+                        for (rIdx = 0; rIdx < rxArr.Count(); ++rIdx)
+                        {
+                            const JsonValue& rObj = rxArr.At(rIdx);
+                            int cnt = JsonInt(rObj, "count", 0);
+                            if (cnt <= 0) continue;
+                            const JsonValue& emojiObj = rObj.Get("emoji");
+                            std::string eName = JsonString(emojiObj, "name", "");
+                            std::string eId = JsonString(emojiObj, "id", "");
+                            ReactionInfo rx;
+                            rx.label = !eName.empty() ? eName : (!eId.empty() ? ("#" + eId) : "rx");
+                            rx.count = cnt;
+                            msg.reactions.push_back(rx);
                         }
                     }
 
