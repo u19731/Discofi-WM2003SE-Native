@@ -47,6 +47,9 @@ type_info::~type_info() {}
 #ifndef TBIF_TEXT
 #define TBIF_TEXT 0x00000002
 #endif
+#ifndef TB_SETMAXTEXTROWS
+#define TB_SETMAXTEXTROWS (WM_USER + 60)
+#endif
 #ifndef SHCMBM_OVERRIDEKEY
 #define SHCMBM_OVERRIDEKEY (WM_USER + 403)
 #endif
@@ -307,7 +310,7 @@ static bool Use12hTime = false;
 static bool UseMarkdown = true;
 static bool NotifySoundEnabled = true;
 static int MessageLoadCount = 12;
-static bool AutoSendTyping = false;
+static bool AutoSendTyping = true;
 
 static DWORD LastTypingTick = 0;
 static bool NetBusy = false;
@@ -408,17 +411,53 @@ static COLORREF GetFgColor()
 static COLORREF GetMutedColor(bool selected)
 {
     if (selected) return GetSysColor(COLOR_HIGHLIGHTTEXT);
-    if (ThemeMode == THEME_BLACK) return RGB(165, 170, 178);
-    if (ThemeMode == THEME_DARK) return RGB(163, 168, 177);
+    if (ThemeMode == THEME_BLACK) return RGB(175, 180, 190);
+    if (ThemeMode == THEME_DARK) return RGB(170, 175, 185);
     return GetSysColor(COLOR_GRAYTEXT);
 }
 
 static COLORREF GetAccentColor(bool selected)
 {
-    if (selected) return GetSysColor(COLOR_HIGHLIGHTTEXT);
+    if (selected)
+    {
+        if (ThemeMode == THEME_BLACK || ThemeMode == THEME_DARK)
+            return RGB(255, 255, 255);
+        return GetSysColor(COLOR_HIGHLIGHTTEXT);
+    }
     if (ThemeMode == THEME_BLACK) return RGB(130, 177, 255);
     if (ThemeMode == THEME_DARK) return RGB(114, 159, 255);
     return RGB(0, 88, 180);
+}
+
+static COLORREF EnsureContrastingFg(COLORREF fg, COLORREF bg)
+{
+    if (fg == bg)
+        return (bg == RGB(0, 0, 0)) ? RGB(255, 255, 255) : RGB(0, 0, 0);
+    return fg;
+}
+
+static COLORREF GetReadableListFgColor(bool selected)
+{
+    COLORREF bg = GetBgColor();
+    if (selected)
+    {
+        if (ThemeMode == THEME_BLACK || ThemeMode == THEME_DARK)
+            return RGB(255, 255, 255);
+        return EnsureContrastingFg(GetSysColor(COLOR_HIGHLIGHTTEXT),
+                                   GetSysColor(COLOR_HIGHLIGHT));
+    }
+    return EnsureContrastingFg(GetFgColor(), bg);
+}
+
+static COLORREF GetReadableListBgColor(bool selected)
+{
+    if (selected)
+    {
+        if (ThemeMode == THEME_BLACK) return RGB(38, 68, 124);
+        if (ThemeMode == THEME_DARK)  return RGB(55, 85, 145);
+        return GetSysColor(COLOR_HIGHLIGHT);
+    }
+    return GetBgColor();
 }
 
 static void RecreateUiResources()
@@ -487,7 +526,16 @@ static TString Utf8ToWide(const std::string& input)
     if (input.empty()) return TString();
     int count = MultiByteToWideChar(CP_UTF8, 0, input.c_str(),
                                     (int)input.size(), 0, 0);
-    if (count <= 0) throw std::string("Could not decode UTF-8 text.");
+    if (count <= 0)
+    {
+        count = MultiByteToWideChar(CP_ACP, 0, input.c_str(),
+                                    (int)input.size(), 0, 0);
+        if (count <= 0) throw std::string("Could not decode text.");
+        TString fallback(count, TEXT('\0'));
+        MultiByteToWideChar(CP_ACP, 0, input.c_str(), (int)input.size(),
+                            &fallback[0], count);
+        return fallback;
+    }
     TString output(count, TEXT('\0'));
     if (MultiByteToWideChar(CP_UTF8, 0, input.c_str(), (int)input.size(),
                             &output[0], count) != count)
@@ -1274,28 +1322,6 @@ static std::string BuildMessageBodyText(const Message& msg)
     return body;
 }
 
-static COLORREF GetReadableListFgColor(bool selected)
-{
-    if (selected)
-    {
-        if (ThemeMode == THEME_BLACK) return RGB(255, 255, 255);
-        if (ThemeMode == THEME_DARK)  return RGB(255, 255, 255);
-        return GetSysColor(COLOR_HIGHLIGHTTEXT);
-    }
-    return GetFgColor();
-}
-
-static COLORREF GetReadableListBgColor(bool selected)
-{
-    if (selected)
-    {
-        if (ThemeMode == THEME_BLACK) return RGB(38, 68, 124);
-        if (ThemeMode == THEME_DARK)  return RGB(55, 85, 145);
-        return GetSysColor(COLOR_HIGHLIGHT);
-    }
-    return GetBgColor();
-}
-
 static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
 {
     if (maxWidth < 24) maxWidth = 24;
@@ -1367,7 +1393,7 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
     if (msg.showAuthor)
     {
         std::string header = BuildMessageHeaderLine(msg);
-        SetTextColor(dis->hDC, GetAccentColor(selected));
+        SetTextColor(dis->hDC, EnsureContrastingFg(GetAccentColor(selected), bg));
 
         RECT hdrRect = {left, top, right, dis->rcItem.bottom - 2};
         RECT calcHdr = {0, 0, (right - left > 16) ? (right - left) : 16, 0};
@@ -1398,7 +1424,7 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
         }
 
         SelectObject(dis->hDC, UiFont ? UiFont : GetStockObject(SYSTEM_FONT));
-        SetTextColor(dis->hDC, GetReadableListFgColor(selected));
+        SetTextColor(dis->hDC, EnsureContrastingFg(GetReadableListFgColor(selected), bg));
         RECT bodyRect = {left + 1, bodyTop, right - 1, dis->rcItem.bottom - 1};
         try
         {
@@ -1921,11 +1947,23 @@ static void SetSoftkeyOverrides(HWND window, bool enabled)
     }
 }
 
+static void ApplySoftkeyButtonText(HWND menuBar, int cmdId, const TCHAR* text)
+{
+    if (menuBar == 0) return;
+    SendMessage(menuBar, TB_SETMAXTEXTROWS, 1, 0);
+
+    TBBUTTONINFO tbi;
+    ZeroMemory(&tbi, sizeof(tbi));
+    tbi.cbSize = sizeof(tbi);
+    tbi.dwMask = TBIF_TEXT;
+    tbi.pszText = (LPTSTR)text;
+    SendMessage(menuBar, TB_SETBUTTONINFO, (WPARAM)cmdId, (LPARAM)&tbi);
+}
+
 static void SetMenuBarButtonLabel(HWND menuBar, int index, int cmdId,
                                   const TCHAR* text)
 {
     if (menuBar == 0) return;
-
     SendMessage(menuBar, TB_SETMAXTEXTROWS, 1, 0);
 
     TBBUTTON tb;
@@ -1937,12 +1975,7 @@ static void SetMenuBarButtonLabel(HWND menuBar, int index, int cmdId,
     tb.iString = (INT_PTR)text;
     SendMessage(menuBar, TB_INSERTBUTTON, (WPARAM)index, (LPARAM)&tb);
 
-    TBBUTTONINFO tbi;
-    ZeroMemory(&tbi, sizeof(tbi));
-    tbi.cbSize = sizeof(tbi);
-    tbi.dwMask = TBIF_TEXT;
-    tbi.pszText = (LPTSTR)text;
-    SendMessage(menuBar, TB_SETBUTTONINFO, (WPARAM)cmdId, (LPARAM)&tbi);
+    ApplySoftkeyButtonText(menuBar, cmdId, text);
 }
 
 static void SetupSmartphoneSoftkeys(HWND window)
@@ -1991,21 +2024,10 @@ static void UpdateSoftkeys()
 {
     if (MenuBarHwnd != 0)
     {
-        SendMessage(MenuBarHwnd, TB_SETMAXTEXTROWS, 1, 0);
-
-        TBBUTTONINFO tbi;
-        ZeroMemory(&tbi, sizeof(tbi));
-        tbi.cbSize = sizeof(tbi);
-        tbi.dwMask = TBIF_TEXT;
-        tbi.pszText = (LPTSTR)TEXT("Exit");
-        SendMessage(MenuBarHwnd, TB_SETBUTTONINFO, (WPARAM)ID_SOFT_LEFT,
-                    (LPARAM)&tbi);
-        tbi.pszText = (LPTSTR)TEXT("Menu");
-        SendMessage(MenuBarHwnd, TB_SETBUTTONINFO, (WPARAM)ID_SOFT_RIGHT,
-                    (LPARAM)&tbi);
-
+        ApplySoftkeyButtonText(MenuBarHwnd, ID_SOFT_LEFT, TEXT("Exit"));
+        ApplySoftkeyButtonText(MenuBarHwnd, ID_SOFT_RIGHT, TEXT("Menu"));
         ShowWindow(MenuBarHwnd, SW_SHOW);
-        InvalidateRect(MenuBarHwnd, 0, FALSE);
+        InvalidateRect(MenuBarHwnd, 0, TRUE);
     }
 }
 
@@ -2158,7 +2180,6 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
 static void ShowLogin()
 {
     InChatView = false;
-    Layout(MainWindow);
     ShowWindow(ProxyLabel, SW_SHOW);
     ShowWindow(ProxyEdit, SW_SHOW);
     ShowWindow(TokenLabel, SW_SHOW);
@@ -2182,6 +2203,7 @@ static void ShowLogin()
     ShowWindow(DeleteButton, SW_HIDE);
     ShowWindow(LogoutButton, SW_HIDE);
 
+    Layout(MainWindow);
     UpdateSoftkeys();
     UpdateButtonCursorHighlight(ProxyEdit);
     SetStatus("Proxy: " + ResolveEffectiveProxy());
@@ -2191,7 +2213,6 @@ static void ShowLogin()
 static void ShowChat()
 {
     InChatView = true;
-    Layout(MainWindow);
     ShowWindow(ProxyLabel, SW_HIDE);
     ShowWindow(ProxyEdit, SW_HIDE);
     ShowWindow(TokenLabel, SW_HIDE);
@@ -2216,6 +2237,7 @@ static void ShowChat()
     ShowWindow(PingButton, SW_HIDE);
     ShowWindow(LogoutButton, SW_HIDE);
 
+    Layout(MainWindow);
     UpdateSendControlsForSelectedChannel();
     UpdateSoftkeys();
     UpdateDefaultStatusLine();
@@ -2649,6 +2671,7 @@ static void PopulateMessageList(bool selectNewest,
         }
         SelectedMessageIdx = target;
     }
+    InvalidateRect(MessageList, 0, TRUE);
 }
 
 static std::string ExtractReleaseExeAsset(const JsonValue& rel,
@@ -3402,7 +3425,7 @@ static void ShowPreferences()
         TEXT("Preferences"),
         MB_YESNO | MB_ICONQUESTION);
     AutoSendTyping = (res == IDYES);
-    
+
     res = ShowSystemDialog(
         TEXT("Messages to load per page:\r\nYes = 20, No = 8, Cancel = 12"),
         TEXT("Message Count"),
@@ -3410,7 +3433,7 @@ static void ShowPreferences()
     if (res == IDYES) MessageLoadCount = 20;
     else if (res == IDNO) MessageLoadCount = 8;
     else MessageLoadCount = 12;
-    
+
     PersistCurrentSettings();
 
     const char* tLabel = (ThemeMode == THEME_BLACK) ? "Blk" :
@@ -3599,7 +3622,8 @@ static void StartSendChatMessage(bool asReply)
         }
         body += "}";
 
-        SendTypingIndicator();
+        if (AutoSendTyping)
+            SendTypingIndicator();
         RefreshAfterWrite = true;
         WorkerArgs* args = new WorkerArgs();
         args->op = ASYNC_SEND;
@@ -3723,31 +3747,35 @@ static void Layout(HWND window)
 
     if (!InChatView)
     {
+        int labelH = 14;
+        int editH = 18;
+        int btnH = 18;
         int btnW = (innerW - 2) / 2;
         int y = 2;
-        MoveWindow(ProxyLabel, margin, y, innerW, 12, TRUE);
-        y += 13;
-        MoveWindow(ProxyEdit, margin, y, innerW, 16, TRUE);
-        y += 18;
-        MoveWindow(TokenLabel, margin, y, innerW, 12, TRUE);
-        y += 13;
-        MoveWindow(TokenEdit, margin, y, innerW, 16, TRUE);
-        y += 19;
-        MoveWindow(ImportTokenButton, margin, y, btnW, 17, TRUE);
+
+        MoveWindow(ProxyLabel, margin, y, innerW, labelH, TRUE);
+        y += labelH + 2;
+        MoveWindow(ProxyEdit, margin, y, innerW, editH, TRUE);
+        y += editH + 3;
+        MoveWindow(TokenLabel, margin, y, innerW, labelH, TRUE);
+        y += labelH + 2;
+        MoveWindow(TokenEdit, margin, y, innerW, editH, TRUE);
+        y += editH + 4;
+        MoveWindow(ImportTokenButton, margin, y, btnW, btnH, TRUE);
         MoveWindow(LoginButton, margin + btnW + 2, y,
-                   innerW - btnW - 2, 17, TRUE);
-        y += 19;
+                   innerW - btnW - 2, btnH, TRUE);
+        y += btnH + 3;
         int statusH = height - y - 2;
         if (statusH < 0) statusH = 0;
         MoveWindow(StatusText, margin, y, innerW, statusH, TRUE);
         return;
     }
 
-    int comboH = 15;
-    int statusH = 12;
-    int btnH = 15;
-    int editH = 16;
-    int gap = 1;
+    int comboH = 17;
+    int statusH = 14;
+    int btnH = 16;
+    int editH = 18;
+    int gap = 2;
 
     int y = 1;
     MoveWindow(GuildList, margin, y, innerW, comboH, TRUE);
@@ -3757,7 +3785,7 @@ static void Layout(HWND window)
     MoveWindow(StatusText, margin, y, innerW, statusH, TRUE);
     y += statusH + gap;
 
-    int bottomBarH = editH + btnH + gap * 2 + 1;
+    int bottomBarH = editH + btnH + gap * 2;
     int editY = height - bottomBarH - gap;
     if (editY < y + 8) editY = y + 8;
 
@@ -3768,7 +3796,7 @@ static void Layout(HWND window)
     MoveWindow(MessageList, margin, msgTop, innerW, msgH, TRUE);
     MoveWindow(MessageEdit, margin, editY, innerW, editH, TRUE);
 
-    int rowY = editY + editH + gap + 1;
+    int rowY = editY + editH + gap;
     int quarterW = (innerW - gap * 3) / 4;
     if (quarterW < 8) quarterW = 8;
     MoveWindow(SendButton, margin, rowY, quarterW, btnH, TRUE);
@@ -3910,7 +3938,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (wParam == ID_MESSAGES)
         {
             MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
-            mis->itemHeight = 24;
+            mis->itemHeight = 26;
             return TRUE;
         }
         break;
@@ -3931,8 +3959,10 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_CTLCOLORSTATIC:
         {
             HDC hdc = (HDC)wParam;
-            SetTextColor(hdc, GetFgColor());
-            SetBkColor(hdc, GetSurfaceColor());
+            COLORREF bg = GetSurfaceColor();
+            COLORREF fg = EnsureContrastingFg(GetFgColor(), bg);
+            SetTextColor(hdc, fg);
+            SetBkColor(hdc, bg);
             return (LRESULT)FaceBrush;
         }
 
@@ -3940,17 +3970,21 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_CTLCOLORLISTBOX:
         {
             HDC hdc = (HDC)wParam;
-            SetTextColor(hdc, GetFgColor());
-            SetBkColor(hdc, GetBgColor());
+            COLORREF bg = GetBgColor();
+            COLORREF fg = EnsureContrastingFg(GetFgColor(), bg);
+            SetTextColor(hdc, fg);
+            SetBkColor(hdc, bg);
             return (LRESULT)WindowBrush;
         }
 
     case WM_CTLCOLORBTN:
         {
             HDC hdc = (HDC)wParam;
-            SetTextColor(hdc, ThemeMode == THEME_SYSTEM
-                ? GetSysColor(COLOR_BTNTEXT) : GetFgColor());
-            SetBkColor(hdc, GetSurfaceColor());
+            COLORREF bg = GetSurfaceColor();
+            COLORREF fg = (ThemeMode == THEME_SYSTEM)
+                ? GetSysColor(COLOR_BTNTEXT) : GetFgColor();
+            SetTextColor(hdc, EnsureContrastingFg(fg, bg));
+            SetBkColor(hdc, bg);
             return (LRESULT)FaceBrush;
         }
 
