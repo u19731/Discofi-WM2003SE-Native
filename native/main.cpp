@@ -391,9 +391,6 @@ static void OnChannelSelectionChanged();
 static TString Utf8ToWide(const std::string& input);
 static std::string WideToUtf8(const TString& input);
 
-// Explicitly detects Windows CE / Windows Mobile kernel version and platform type.
-// Returns isWm5OrLater = true ONLY when confirmed to be CE 5.1+ (WM5.0 / WM6.x / newer).
-// Any older or unconfirmed version safely defaults to pre-WM5.0+ mode.
 static DetectedOsInfo DetectDeviceOsInfo()
 {
     DetectedOsInfo info;
@@ -955,9 +952,9 @@ static int ComputeWrappedMessageHeight(HWND listHwnd, int itemIndex)
 
     if (hdc) ReleaseDC(listHwnd, hdc);
 
-    int h = totalH + 4;
+    int h = totalH + 6;
     if (h < baseHeight) h = baseHeight;
-    if (h > 260) h = 260;
+    if (h > 480) h = 480;
     return h;
 }
 
@@ -1495,7 +1492,6 @@ static std::string FormatDisplayBody(const Message& msg)
     return out;
 }
 
-// Pre-WM5.0+ message line format: Author (time) [->Reply]: body
 static std::string BuildMessageListLine(const Message& msg)
 {
     std::string line = msg.author;
@@ -1512,7 +1508,6 @@ static std::string BuildMessageListLine(const Message& msg)
     return line;
 }
 
-// WM5.0+ stylized message line: no [] around username, no @ before time
 static std::string BuildStylizedMessageListLine(const Message& msg)
 {
     std::string header = msg.author;
