@@ -47,9 +47,6 @@ type_info::~type_info() {}
 #ifndef TBIF_TEXT
 #define TBIF_TEXT 0x00000002
 #endif
-#ifndef TB_SETMAXTEXTROWS
-#define TB_SETMAXTEXTROWS (WM_USER + 60)
-#endif
 #ifndef SHCMBM_OVERRIDEKEY
 #define SHCMBM_OVERRIDEKEY (WM_USER + 403)
 #endif
@@ -64,12 +61,6 @@ type_info::~type_info() {}
 #endif
 #ifndef WM_SYSCOLORCHANGE
 #define WM_SYSCOLORCHANGE 0x0015
-#endif
-#ifndef COLOR_HOTLIGHT
-#define COLOR_HOTLIGHT 26
-#endif
-#ifndef LBS_OWNERDRAWVARIABLE
-#define LBS_OWNERDRAWVARIABLE 0x0020L
 #endif
 #ifndef DT_END_ELLIPSIS
 #define DT_END_ELLIPSIS 0x00008000
@@ -144,16 +135,6 @@ struct Message
     std::vector<EmbedInfo> embeds;
     std::vector<ReactionInfo> reactions;
     std::vector<MentionEntry> mentions;
-};
-
-struct FormattedRun
-{
-    std::string text;
-    bool bold;
-    bool italic;
-    bool monospace;
-    bool link;
-    bool subtext;
 };
 
 enum AsyncOpType
@@ -260,6 +241,7 @@ enum ControlId
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
 static const char* DefaultTlspProxy = "http://127.0.0.1:80";
 static const unsigned __int64 PERM_SEND_MESSAGES = 0x0000000000000800ui64;
+static const int MessageRowHeight = 36;
 
 static HINSTANCE AppInstance;
 static HWND MainWindow;
@@ -393,14 +375,6 @@ static COLORREF GetSurfaceColor()
     return GetSysColor(COLOR_BTNFACE);
 }
 
-static COLORREF GetEmbedBgColor(bool selected)
-{
-    if (selected) return GetSysColor(COLOR_HIGHLIGHT);
-    if (ThemeMode == THEME_BLACK) return RGB(20, 21, 25);
-    if (ThemeMode == THEME_DARK) return RGB(52, 55, 61);
-    return RGB(236, 238, 242);
-}
-
 static COLORREF GetFgColor()
 {
     if (ThemeMode == THEME_BLACK) return RGB(255, 255, 255);
@@ -408,22 +382,10 @@ static COLORREF GetFgColor()
     return GetSysColor(COLOR_WINDOWTEXT);
 }
 
-static COLORREF GetMutedColor(bool selected)
-{
-    if (selected) return GetSysColor(COLOR_HIGHLIGHTTEXT);
-    if (ThemeMode == THEME_BLACK) return RGB(175, 180, 190);
-    if (ThemeMode == THEME_DARK) return RGB(170, 175, 185);
-    return GetSysColor(COLOR_GRAYTEXT);
-}
-
 static COLORREF GetAccentColor(bool selected)
 {
     if (selected)
-    {
-        if (ThemeMode == THEME_BLACK || ThemeMode == THEME_DARK)
-            return RGB(255, 255, 255);
-        return GetSysColor(COLOR_HIGHLIGHTTEXT);
-    }
+        return RGB(255, 255, 255);
     if (ThemeMode == THEME_BLACK) return RGB(130, 177, 255);
     if (ThemeMode == THEME_DARK) return RGB(114, 159, 255);
     return RGB(0, 88, 180);
@@ -440,12 +402,7 @@ static COLORREF GetReadableListFgColor(bool selected)
 {
     COLORREF bg = GetBgColor();
     if (selected)
-    {
-        if (ThemeMode == THEME_BLACK || ThemeMode == THEME_DARK)
-            return RGB(255, 255, 255);
-        return EnsureContrastingFg(GetSysColor(COLOR_HIGHLIGHTTEXT),
-                                   GetSysColor(COLOR_HIGHLIGHT));
-    }
+        return RGB(255, 255, 255);
     return EnsureContrastingFg(GetFgColor(), bg);
 }
 
@@ -1067,121 +1024,11 @@ static std::string ResolveMentionTag(const std::string& rawTag,
     return rawTag;
 }
 
-static void AppendRun(std::vector<FormattedRun>& out, const std::string& txt,
-                      bool bold, bool italic, bool mono, bool link, bool subtext)
+static std::string FormatDisplayBody(const Message& msg)
 {
-    if (txt.empty()) return;
-    if (!out.empty())
-    {
-        FormattedRun& prev = out.back();
-        if (prev.bold == bold && prev.italic == italic &&
-            prev.monospace == mono && prev.link == link &&
-            prev.subtext == subtext)
-        {
-            prev.text += txt;
-            return;
-        }
-    }
-    FormattedRun r;
-    r.text = txt;
-    r.bold = bold;
-    r.italic = italic;
-    r.monospace = mono;
-    r.link = link;
-    r.subtext = subtext;
-    out.push_back(r);
-}
-
-static std::string BuildReactionsSummary(const Message& msg)
-{
-    if (msg.reactions.empty()) return "";
-    std::string out = "  [";
-    size_t i = 0;
-    for (i = 0; i < msg.reactions.size(); ++i)
-    {
-        if (i > 0) out += " ";
-        char buf[64];
-        sprintf(buf, "%s %d", msg.reactions[i].label.c_str(), msg.reactions[i].count);
-        out += buf;
-    }
-    out += "]";
-    return out;
-}
-
-static std::string BuildEmbedsSummary(const Message& msg)
-{
-    if (msg.embeds.empty()) return "";
     std::string out;
-    size_t i = 0;
-    for (i = 0; i < msg.embeds.size(); ++i)
-    {
-        const EmbedInfo& e = msg.embeds[i];
-        out += "\r\n  | ";
-        if (!e.title.empty())
-        {
-            out += e.title;
-            if (!e.description.empty()) out += ": ";
-        }
-        if (!e.description.empty())
-            out += e.description;
-    }
-    return out;
-}
-
-static bool ShouldClusterWithPrevious(const Message& prev, const Message& cur)
-{
-    if (!cur.replyToId.empty()) return false;
-    if (prev.authorId.empty() || prev.authorId != cur.authorId) return false;
-    unsigned __int64 prevSf = ParseSnowflake(prev.id);
-    unsigned __int64 curSf = ParseSnowflake(cur.id);
-    if (prevSf == 0 || curSf == 0 || curSf < prevSf) return false;
-    unsigned __int64 diffMs = (curSf >> 22) - (prevSf >> 22);
-    return diffMs <= 300000ui64;
-}
-
-static void RecomputeAuthorClustering(std::vector<Message>& list)
-{
-    size_t i = 0;
-    for (i = 0; i < list.size(); ++i)
-    {
-        if (i == 0)
-            list[i].showAuthor = true;
-        else
-            list[i].showAuthor = !ShouldClusterWithPrevious(list[i - 1], list[i]);
-    }
-}
-
-static std::string BuildMessageHeaderLine(const Message& msg)
-{
-    std::string header = msg.author;
-    std::string timeStr = FormatSnowflakeTime(msg.id);
-    if (!timeStr.empty())
-        header += "  " + timeStr;
-    if (!msg.replyToId.empty())
-    {
-        header += msg.replyAuthor.empty()
-            ? "  [Reply]"
-            : ("  [Reply -> " + msg.replyAuthor + "]");
-    }
-    if (!msg.attachments.empty())
-    {
-        char attBuf[24];
-        sprintf(attBuf, "  [Att:%u]", (unsigned int)msg.attachments.size());
-        header += attBuf;
-    }
-    if (msg.edited)
-        header += " (edited)";
-    return header;
-}
-
-static std::vector<FormattedRun> BuildMessageRuns(const Message& msg)
-{
-    std::vector<FormattedRun> runs;
     const std::string& src = msg.content;
-    bool bold = false;
-    bool italic = false;
     bool mono = false;
-    bool subtext = false;
     bool lineStart = true;
 
     size_t i = 0;
@@ -1189,11 +1036,9 @@ static std::vector<FormattedRun> BuildMessageRuns(const Message& msg)
     {
         char c = src[i];
         if (c == '\r') { ++i; continue; }
-
         if (c == '\n')
         {
-            AppendRun(runs, " ", false, false, mono, false, false);
-            subtext = false;
+            out += " ";
             lineStart = true;
             ++i;
             continue;
@@ -1207,7 +1052,6 @@ static std::vector<FormattedRun> BuildMessageRuns(const Message& msg)
                 while (p < src.size() && src[p] == '#') ++p;
                 if (p - i <= 3 && p < src.size() && src[p] == ' ')
                 {
-                    bold = true;
                     i = p + 1;
                     lineStart = false;
                     continue;
@@ -1216,7 +1060,6 @@ static std::vector<FormattedRun> BuildMessageRuns(const Message& msg)
             if (lineStart && c == '-' && i + 2 < src.size() &&
                 src[i + 1] == '#' && src[i + 2] == ' ')
             {
-                subtext = true;
                 i += 3;
                 lineStart = false;
                 continue;
@@ -1225,23 +1068,19 @@ static std::vector<FormattedRun> BuildMessageRuns(const Message& msg)
             {
                 if (i + 1 < src.size() && src[i + 1] == '*')
                 {
-                    if (bold || src.find("**", i + 2) != std::string::npos)
+                    if (src.find("**", i + 2) != std::string::npos ||
+                        out.find("**") != std::string::npos)
                     {
-                        bold = !bold;
                         i += 2;
                         lineStart = false;
                         continue;
                     }
                 }
-                else
+                else if (src.find('*', i + 1) != std::string::npos)
                 {
-                    if (italic || src.find('*', i + 1) != std::string::npos)
-                    {
-                        italic = !italic;
-                        i += 1;
-                        lineStart = false;
-                        continue;
-                    }
+                    i += 1;
+                    lineStart = false;
+                    continue;
                 }
             }
             if (c == '<' && i + 2 < src.size() &&
@@ -1250,32 +1089,11 @@ static std::vector<FormattedRun> BuildMessageRuns(const Message& msg)
                 size_t closePos = src.find('>', i + 2);
                 if (closePos != std::string::npos && closePos - i < 32)
                 {
-                    std::string tag = src.substr(i, closePos - i + 1);
-                    AppendRun(runs, ResolveMentionTag(tag, msg),
-                              true, italic, false, true, false);
+                    out += ResolveMentionTag(src.substr(i, closePos - i + 1), msg);
                     i = closePos + 1;
                     lineStart = false;
                     continue;
                 }
-            }
-            if (c == 'h' &&
-                (src.compare(i, 7, "http://") == 0 ||
-                 src.compare(i, 8, "https://") == 0))
-            {
-                size_t endUrl = i;
-                while (endUrl < src.size())
-                {
-                    char u = src[endUrl];
-                    if (u == ' ' || u == '\t' || u == '\n' || u == '\r' ||
-                        u == '<' || u == '>' || u == '"' || u == '\'')
-                        break;
-                    ++endUrl;
-                }
-                AppendRun(runs, src.substr(i, endUrl - i),
-                          false, italic, false, true, false);
-                i = endUrl;
-                lineStart = false;
-                continue;
             }
         }
 
@@ -1290,90 +1108,62 @@ static std::vector<FormattedRun> BuildMessageRuns(const Message& msg)
             }
         }
 
-        AppendRun(runs, std::string(1, c), bold, italic, mono, false, subtext);
+        out += c;
         lineStart = false;
         ++i;
     }
 
-    if (!msg.showAuthor)
+    if (!msg.attachments.empty())
     {
-        if (!msg.attachments.empty())
+        char attBuf[28];
+        sprintf(attBuf, " [Att:%u]", (unsigned int)msg.attachments.size());
+        out += attBuf;
+    }
+    if (msg.edited)
+        out += " (edited)";
+
+    size_t e = 0;
+    for (e = 0; e < msg.embeds.size(); ++e)
+    {
+        if (!msg.embeds[e].title.empty())
+            out += " | " + msg.embeds[e].title;
+        else if (!msg.embeds[e].description.empty())
+            out += " | " + msg.embeds[e].description;
+    }
+
+    if (!msg.reactions.empty())
+    {
+        out += " [";
+        size_t r = 0;
+        for (r = 0; r < msg.reactions.size(); ++r)
         {
-            char attBuf[24];
-            sprintf(attBuf, " [Att:%u]", (unsigned int)msg.attachments.size());
-            AppendRun(runs, attBuf, false, false, false, false, true);
+            if (r > 0) out += " ";
+            char rxBuf[48];
+            sprintf(rxBuf, "%s %d", msg.reactions[r].label.c_str(),
+                    msg.reactions[r].count);
+            out += rxBuf;
         }
-        if (msg.edited)
-            AppendRun(runs, " (edited)", false, false, false, false, true);
+        out += "]";
     }
 
-    std::string embText = BuildEmbedsSummary(msg);
-    if (!embText.empty())
-        AppendRun(runs, embText, false, false, false, false, false);
-
-    std::string rxText = BuildReactionsSummary(msg);
-    if (!rxText.empty())
-        AppendRun(runs, rxText, false, false, false, false, true);
-
-    return runs;
+    if (out.empty())
+        out = "(no text)";
+    return out;
 }
 
-static std::string BuildMessageBodyText(const Message& msg)
+static std::string BuildMessageHeaderLine(const Message& msg)
 {
-    std::vector<FormattedRun> runs = BuildMessageRuns(msg);
-    std::string body;
-    size_t i = 0;
-    for (i = 0; i < runs.size(); ++i)
-        body += runs[i].text;
-    if (body.empty() && !msg.id.empty())
-        body = "(no text)";
-    return body;
-}
-
-static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
-{
-    if (maxWidth < 24) maxWidth = 24;
-    int innerW = maxWidth - 10;
-    if (innerW < 16) innerW = 16;
-
-    int hdrH = 0;
-    HFONT prevFont = (HFONT)SelectObject(
-        hdc, UiBoldFont ? UiBoldFont : (HFONT)GetStockObject(SYSTEM_FONT));
-
-    if (msg.showAuthor)
+    std::string header = msg.author;
+    std::string timeStr = FormatSnowflakeTime(msg.id);
+    if (!timeStr.empty())
+        header += "  " + timeStr;
+    if (!msg.replyToId.empty())
     {
-        std::string header = BuildMessageHeaderLine(msg);
-        TString wideHeader = Utf8ToWide(header);
-        RECT hdrRc = {0, 0, innerW, 0};
-        DrawText(hdc, wideHeader.c_str(), (int)wideHeader.size(), &hdrRc,
-                 DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
-        hdrH = hdrRc.bottom - hdrRc.top;
-        if (hdrH < 13) hdrH = 13;
+        header += msg.replyAuthor.empty()
+            ? "  [Reply]"
+            : ("  [Reply->" + msg.replyAuthor + "]");
     }
-
-    SelectObject(hdc, UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT));
-    std::string body = BuildMessageBodyText(msg);
-    int bodyH = 13;
-    if (!body.empty())
-    {
-        TString wideBody = Utf8ToWide(body);
-        RECT bodyRc = {0, 0, innerW, 0};
-        DrawText(hdc, wideBody.c_str(), (int)wideBody.size(), &bodyRc,
-                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-        int calcH = bodyRc.bottom - bodyRc.top + 2;
-        if (calcH > bodyH) bodyH = calcH;
-    }
-
-    SelectObject(hdc, prevFont);
-
-    int topPad = msg.showAuthor ? 3 : 2;
-    int gapAfterHdr = msg.showAuthor ? 2 : 0;
-    int total = topPad + hdrH + gapAfterHdr + bodyH + 4;
-    if (!msg.embeds.empty()) total += 4;
-    int minH = msg.showAuthor ? 26 : 16;
-    if (total < minH) total = minH;
-    if (total > 240) total = 240;
-    return total;
+    return header;
 }
 
 static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
@@ -1385,158 +1175,46 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
 
     COLORREF bg = GetReadableListBgColor(selected);
+    SetBkMode(dis->hDC, OPAQUE);
+    SetBkColor(dis->hDC, bg);
+
     HBRUSH hbr = CreateSolidBrush(bg);
     FillRect(dis->hDC, &dis->rcItem, hbr);
     DeleteObject(hbr);
 
-    SetBkMode(dis->hDC, TRANSPARENT);
-
-    int left = dis->rcItem.left + 4;
-    int right = dis->rcItem.right - 4;
-    int top = dis->rcItem.top + (msg.showAuthor ? 3 : 2);
-    int bodyTop = top;
+    int left = dis->rcItem.left + 3;
+    int right = dis->rcItem.right - 3;
+    int top = dis->rcItem.top + 2;
+    int bottom = dis->rcItem.bottom - 2;
+    if (right <= left + 4 || bottom <= top + 4) return;
 
     HFONT prevFont = (HFONT)SelectObject(
         dis->hDC, UiBoldFont ? UiBoldFont : (HFONT)GetStockObject(SYSTEM_FONT));
 
-    if (msg.showAuthor)
+    std::string header = BuildMessageHeaderLine(msg);
+    SetTextColor(dis->hDC, EnsureContrastingFg(GetAccentColor(selected), bg));
+    RECT hdrRect = {left, top, right, top + 13};
+    try
     {
-        std::string header = BuildMessageHeaderLine(msg);
-        SetTextColor(dis->hDC, EnsureContrastingFg(GetAccentColor(selected), bg));
+        TString wideHdr = Utf8ToWide(header);
+        DrawText(dis->hDC, wideHdr.c_str(), (int)wideHdr.size(), &hdrRect,
+                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    catch (const std::string&) {}
 
-        RECT hdrRect = {left, top, right, dis->rcItem.bottom - 2};
-        RECT calcHdr = {0, 0, (right - left > 16) ? (right - left) : 16, 0};
-        int hdrH = 13;
+    SelectObject(dis->hDC, UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT));
+    SetTextColor(dis->hDC, EnsureContrastingFg(GetReadableListFgColor(selected), bg));
+    RECT bodyRect = {left, top + 13, right, bottom};
+    if (bodyRect.bottom > bodyRect.top)
+    {
+        std::string body = FormatDisplayBody(msg);
         try
         {
-            TString wideHdr = Utf8ToWide(header);
-            DrawText(dis->hDC, wideHdr.c_str(), (int)wideHdr.size(), &calcHdr,
-                     DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
-            if (calcHdr.bottom - calcHdr.top > hdrH)
-                hdrH = calcHdr.bottom - calcHdr.top;
-            DrawText(dis->hDC, wideHdr.c_str(), (int)wideHdr.size(), &hdrRect,
-                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            TString wideBody = Utf8ToWide(body);
+            DrawText(dis->hDC, wideBody.c_str(), (int)wideBody.size(), &bodyRect,
+                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         }
         catch (const std::string&) {}
-        bodyTop = top + hdrH + 2;
-    }
-
-    std::vector<FormattedRun> runs = BuildMessageRuns(msg);
-    if (!runs.empty() && bodyTop < dis->rcItem.bottom - 1)
-    {
-        if (!msg.embeds.empty() && dis->rcItem.bottom - bodyTop > 10)
-        {
-            RECT embRect = {left, bodyTop, right, dis->rcItem.bottom - 2};
-            HBRUSH embBrush = CreateSolidBrush(GetEmbedBgColor(selected));
-            FillRect(dis->hDC, &embRect, embBrush);
-            DeleteObject(embBrush);
-        }
-
-        int curX = left + 1;
-        int curY = bodyTop;
-        int lineH = 12;
-        size_t rIdx = 0;
-        for (rIdx = 0; rIdx < runs.size(); ++rIdx)
-        {
-            const FormattedRun& run = runs[rIdx];
-            if (run.text.empty()) continue;
-
-            HFONT runFont = (run.bold && UiBoldFont) ? UiBoldFont
-                          : (UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT));
-            SelectObject(dis->hDC, runFont);
-
-            COLORREF runColor = GetReadableListFgColor(selected);
-            if (!selected)
-            {
-                if (run.link)
-                    runColor = GetAccentColor(false);
-                else if (run.subtext)
-                    runColor = GetMutedColor(false);
-            }
-            SetTextColor(dis->hDC, EnsureContrastingFg(runColor, bg));
-
-            try
-            {
-                TString wideRun = Utf8ToWide(run.text);
-                size_t pos = 0;
-                while (pos < wideRun.size())
-                {
-                    if (wideRun[pos] == TEXT('\r')) { ++pos; continue; }
-                    if (wideRun[pos] == TEXT('\n'))
-                    {
-                        curX = left + 1;
-                        curY += lineH;
-                        ++pos;
-                        continue;
-                    }
-
-                    int availW = (right - 1) - curX;
-                    if (availW < 10)
-                    {
-                        curX = left + 1;
-                        curY += lineH;
-                        availW = (right - 1) - curX;
-                        if (availW < 10) break;
-                    }
-                    if (curY >= dis->rcItem.bottom - 1) break;
-
-                    int rem = (int)(wideRun.size() - pos);
-                    int fitChars = 0;
-                    SIZE sz = {0, 0};
-                    GetTextExtentExPoint(dis->hDC, wideRun.c_str() + pos,
-                                         rem, availW, &fitChars, 0, &sz);
-                    if (sz.cy > lineH) lineH = sz.cy;
-
-                    if (fitChars <= 0)
-                    {
-                        if (curX > left + 1)
-                        {
-                            curX = left + 1;
-                            curY += lineH;
-                            continue;
-                        }
-                        fitChars = 1;
-                    }
-
-                    RECT drawRc = {curX, curY, right - 1, dis->rcItem.bottom - 1};
-                    DrawText(dis->hDC, wideRun.c_str() + pos, fitChars, &drawRc,
-                             DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-
-                    SIZE drawnSz = {0, 0};
-                    GetTextExtentPoint32(dis->hDC, wideRun.c_str() + pos,
-                                         fitChars, &drawnSz);
-                    curX += drawnSz.cx;
-                    pos += (size_t)fitChars;
-
-                    if (fitChars < rem && pos < wideRun.size())
-                    {
-                        curX = left + 1;
-                        curY += lineH;
-                    }
-                }
-            }
-            catch (const std::string&) {}
-        }
-    }
-    else if (bodyTop < dis->rcItem.bottom - 1)
-    {
-        SelectObject(dis->hDC, UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT));
-        SetTextColor(dis->hDC, EnsureContrastingFg(GetReadableListFgColor(selected), bg));
-        RECT fbRc = {left + 1, bodyTop, right - 1, dis->rcItem.bottom - 1};
-        DrawText(dis->hDC, TEXT("(empty)"), -1, &fbRc,
-                 DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-    }
-
-    bool nextStartsGroup = ((size_t)dis->itemID + 1 >= Messages.size()) ||
-                           Messages[(size_t)dis->itemID + 1].showAuthor;
-    if (!selected && nextStartsGroup)
-    {
-        HPEN pen = CreatePen(PS_SOLID, 1, GetEmbedBgColor(false));
-        HPEN prevPen = (HPEN)SelectObject(dis->hDC, pen);
-        MoveToEx(dis->hDC, dis->rcItem.left + 3, dis->rcItem.bottom - 1, 0);
-        LineTo(dis->hDC, dis->rcItem.right - 3, dis->rcItem.bottom - 1);
-        SelectObject(dis->hDC, prevPen);
-        DeleteObject(pen);
     }
 
     SelectObject(dis->hDC, prevFont);
@@ -2039,24 +1717,10 @@ static void SetSoftkeyOverrides(HWND window, bool enabled)
     }
 }
 
-static void ApplySoftkeyButtonText(HWND menuBar, int cmdId, const TCHAR* text)
-{
-    if (menuBar == 0) return;
-    SendMessage(menuBar, TB_SETMAXTEXTROWS, 1, 0);
-
-    TBBUTTONINFO tbi;
-    ZeroMemory(&tbi, sizeof(tbi));
-    tbi.cbSize = sizeof(tbi);
-    tbi.dwMask = TBIF_TEXT;
-    tbi.pszText = (LPTSTR)text;
-    SendMessage(menuBar, TB_SETBUTTONINFO, (WPARAM)cmdId, (LPARAM)&tbi);
-}
-
 static void SetMenuBarButtonLabel(HWND menuBar, int index, int cmdId,
                                   const TCHAR* text)
 {
     if (menuBar == 0) return;
-    SendMessage(menuBar, TB_SETMAXTEXTROWS, 1, 0);
 
     TBBUTTON tb;
     ZeroMemory(&tb, sizeof(tb));
@@ -2067,7 +1731,12 @@ static void SetMenuBarButtonLabel(HWND menuBar, int index, int cmdId,
     tb.iString = (INT_PTR)text;
     SendMessage(menuBar, TB_INSERTBUTTON, (WPARAM)index, (LPARAM)&tb);
 
-    ApplySoftkeyButtonText(menuBar, cmdId, text);
+    TBBUTTONINFO tbi;
+    ZeroMemory(&tbi, sizeof(tbi));
+    tbi.cbSize = sizeof(tbi);
+    tbi.dwMask = TBIF_TEXT;
+    tbi.pszText = (LPTSTR)text;
+    SendMessage(menuBar, TB_SETBUTTONINFO, (WPARAM)cmdId, (LPARAM)&tbi);
 }
 
 static void SetupSmartphoneSoftkeys(HWND window)
@@ -2116,10 +1785,20 @@ static void UpdateSoftkeys()
 {
     if (MenuBarHwnd != 0)
     {
-        ApplySoftkeyButtonText(MenuBarHwnd, ID_SOFT_LEFT, TEXT("Exit"));
-        ApplySoftkeyButtonText(MenuBarHwnd, ID_SOFT_RIGHT, TEXT("Menu"));
+        TBBUTTONINFO tbi;
+        ZeroMemory(&tbi, sizeof(tbi));
+        tbi.cbSize = sizeof(tbi);
+        tbi.dwMask = TBIF_TEXT;
+        tbi.pszText = (LPTSTR)TEXT("Exit");
+        SendMessage(MenuBarHwnd, TB_SETBUTTONINFO, (WPARAM)ID_SOFT_LEFT,
+                    (LPARAM)&tbi);
+        tbi.pszText = (LPTSTR)TEXT("Menu");
+        SendMessage(MenuBarHwnd, TB_SETBUTTONINFO, (WPARAM)ID_SOFT_RIGHT,
+                    (LPARAM)&tbi);
+
         ShowWindow(MenuBarHwnd, SW_SHOW);
         InvalidateRect(MenuBarHwnd, 0, TRUE);
+        UpdateWindow(MenuBarHwnd);
     }
 }
 
@@ -2723,7 +2402,7 @@ static void PopulateMessageList(bool selectNewest,
     }
 
     LastSeenMessageId = Messages.back().id;
-    RecomputeAuthorClustering(Messages);
+    SendMessage(MessageList, LB_SETITEMHEIGHT, 0, MAKELPARAM(MessageRowHeight, 0));
 
     if (selectNewest || SelectedMessageIdx < 0 ||
         (size_t)SelectedMessageIdx >= Messages.size())
@@ -2731,20 +2410,9 @@ static void PopulateMessageList(bool selectNewest,
         SelectedMessageIdx = (int)Messages.size() - 1;
     }
 
-    RECT listRect;
-    GetClientRect(MessageList, &listRect);
-    int listW = listRect.right - listRect.left;
-    if (listW < 40) listW = 170;
-
-    HDC hdc = GetDC(MessageList);
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
-    {
         SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)TEXT(""));
-        int h = MeasureFormattedHeight(hdc, Messages[idx], listW);
-        SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)idx, (LPARAM)h);
-    }
-    ReleaseDC(MessageList, hdc);
 
     if (!focusMessageId.empty())
     {
@@ -3942,7 +3610,7 @@ static void CreateControls(HWND window)
     OlderButton = AddControl(TEXT("BUTTON"), TEXT("Older"),
                            BS_PUSHBUTTON | WS_TABSTOP, ID_OLDER, window);
     MessageList = AddControl(TEXT("LISTBOX"), TEXT(""),
-                           LBS_NOTIFY | LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT |
+                           LBS_NOTIFY | LBS_OWNERDRAWFIXED |
                            WS_VSCROLL | WS_BORDER | WS_TABSTOP, ID_MESSAGES, window);
     MessageEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER |
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
@@ -4033,7 +3701,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (wParam == ID_MESSAGES)
         {
             MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
-            mis->itemHeight = 26;
+            mis->itemHeight = MessageRowHeight;
             return TRUE;
         }
         break;
