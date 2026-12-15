@@ -136,6 +136,7 @@ struct Message
     std::string replyToId;
     std::string replyAuthor;
     bool edited;
+    bool showAuthor;
     std::vector<AttachmentInfo> attachments;
     std::vector<EmbedInfo> embeds;
     std::vector<ReactionInfo> reactions;
@@ -240,7 +241,14 @@ enum ControlId
     ID_MENU_CHECK_UPDATE = 410,
     ID_MENU_INSERT_MENTION = 411,
     ID_MENU_TOGGLE_MARKDOWN = 412,
-    ID_MENU_OLDER = 413
+    ID_MENU_OLDER = 413,
+    ID_MENU_MSG_ACTIONS = 414,
+    ID_MSG_ACT_REPLY = 420,
+    ID_MSG_ACT_EDIT = 421,
+    ID_MSG_ACT_DELETE = 422,
+    ID_MSG_ACT_COPY = 423,
+    ID_MSG_ACT_MENTION = 424,
+    ID_MSG_ACT_URL = 425
 };
 
 static const TCHAR* WindowClassName = TEXT("DiscofiNativeWindow");
@@ -300,8 +308,10 @@ static bool AutoSendTyping = false;
 static DWORD LastTypingTick = 0;
 static bool NetBusy = false;
 static bool RefreshAfterWrite = false;
+static int HistoryPageOffset = 0;
 static std::string CurrentToken;
 static std::string CurrentProxy = DefaultTlspProxy;
+static std::string CurrentUserId;
 static std::string LoggedInUsername;
 static std::vector<Guild> Guilds;
 static std::vector<Channel> Channels;
@@ -327,6 +337,10 @@ static void StartEditMessage();
 static void StartDeleteMessage();
 static void JumpToSelectedReply();
 static void ShowSelectedMessageAttachments();
+static void ShowSelectedMessageActionMenu();
+static void CopySelectedMessageToBox();
+static void MentionSelectedMessageAuthor();
+static void ShowSelectedMessageUrls();
 static void ShowMentionPickerDialog();
 static void InsertTextAtMessageCaret(const std::string& textToInsert);
 static void SendTypingIndicator();
@@ -669,6 +683,18 @@ static void SetStatus(const std::string& value)
     }
 }
 
+static void UpdateDefaultStatusLine()
+{
+    std::string status = !LoggedInUsername.empty() ? LoggedInUsername : "Ready";
+    if (HistoryPageOffset > 0)
+    {
+        char pageBuf[32];
+        sprintf(pageBuf, " (Older p.%d)", HistoryPageOffset);
+        status += pageBuf;
+    }
+    SetStatus(status);
+}
+
 static void UpdateButtonCursorHighlight(HWND focused)
 {
     if (ImportTokenButton != 0)
@@ -993,6 +1019,29 @@ static std::string BuildEmbedsSummary(const Message& msg)
     return out;
 }
 
+static bool ShouldClusterWithPrevious(const Message& prev, const Message& cur)
+{
+    if (!cur.replyToId.empty()) return false;
+    if (prev.authorId.empty() || prev.authorId != cur.authorId) return false;
+    unsigned __int64 prevSf = ParseSnowflake(prev.id);
+    unsigned __int64 curSf = ParseSnowflake(cur.id);
+    if (prevSf == 0 || curSf == 0 || curSf < prevSf) return false;
+    unsigned __int64 diffMs = (curSf >> 22) - (prevSf >> 22);
+    return diffMs <= 300000ui64;
+}
+
+static void RecomputeAuthorClustering(std::vector<Message>& list)
+{
+    size_t i = 0;
+    for (i = 0; i < list.size(); ++i)
+    {
+        if (i == 0)
+            list[i].showAuthor = true;
+        else
+            list[i].showAuthor = !ShouldClusterWithPrevious(list[i - 1], list[i]);
+    }
+}
+
 static std::string BuildMessageHeaderLine(const Message& msg)
 {
     std::string header = msg.author;
@@ -1141,6 +1190,18 @@ static std::string BuildMessageBodyText(const Message& msg)
     for (i = 0; i < runs.size(); ++i)
         body += runs[i].text;
 
+    if (!msg.showAuthor)
+    {
+        if (!msg.attachments.empty())
+        {
+            char attBuf[24];
+            sprintf(attBuf, " [Att:%u]", (unsigned int)msg.attachments.size());
+            body += attBuf;
+        }
+        if (msg.edited)
+            body += " (edited)";
+    }
+
     std::string embText = BuildEmbedsSummary(msg);
     if (!embText.empty())
         body += embText;
@@ -1158,14 +1219,20 @@ static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
     int innerW = maxWidth - 8;
     if (innerW < 16) innerW = 16;
 
-    HFONT prevFont = (HFONT)SelectObject(hdc, UiBoldFont ? UiBoldFont : GetStockObject(SYSTEM_FONT));
-    std::string header = BuildMessageHeaderLine(msg);
-    TString wideHeader = Utf8ToWide(header);
-    RECT hdrRc = {0, 0, innerW, 0};
-    DrawText(hdc, wideHeader.c_str(), (int)wideHeader.size(), &hdrRc,
-             DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
-    int hdrH = hdrRc.bottom - hdrRc.top;
-    if (hdrH < 12) hdrH = 12;
+    int hdrH = 0;
+    HFONT prevFont = (HFONT)SelectObject(
+        hdc, UiBoldFont ? UiBoldFont : GetStockObject(SYSTEM_FONT));
+
+    if (msg.showAuthor)
+    {
+        std::string header = BuildMessageHeaderLine(msg);
+        TString wideHeader = Utf8ToWide(header);
+        RECT hdrRc = {0, 0, innerW, 0};
+        DrawText(hdc, wideHeader.c_str(), (int)wideHeader.size(), &hdrRc,
+                 DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+        hdrH = hdrRc.bottom - hdrRc.top;
+        if (hdrH < 12) hdrH = 12;
+    }
 
     SelectObject(hdc, UiFont ? UiFont : GetStockObject(SYSTEM_FONT));
     std::string body = BuildMessageBodyText(msg);
@@ -1181,9 +1248,10 @@ static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
 
     SelectObject(hdc, prevFont);
 
-    int total = 3 + hdrH + bodyH + 4;
+    int total = (msg.showAuthor ? 3 : 1) + hdrH + bodyH + 3;
     if (!msg.embeds.empty()) total += 3;
-    if (total < 24) total = 24;
+    int minH = msg.showAuthor ? 24 : 15;
+    if (total < minH) total = minH;
     if (total > 136) total = 136;
     return total;
 }
@@ -1205,29 +1273,34 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
 
     int left = dis->rcItem.left + 4;
     int right = dis->rcItem.right - 4;
-    int top = dis->rcItem.top + 2;
+    int top = dis->rcItem.top + (msg.showAuthor ? 2 : 1);
 
-    std::string header = BuildMessageHeaderLine(msg);
     HFONT prevFont = (HFONT)SelectObject(
         dis->hDC, UiBoldFont ? UiBoldFont : GetStockObject(SYSTEM_FONT));
-    SetTextColor(dis->hDC, GetAccentColor(selected));
 
-    RECT hdrRect = {left, top, right, dis->rcItem.bottom - 2};
-    try
+    int bodyTop = top;
+    if (msg.showAuthor)
     {
-        TString wideHdr = Utf8ToWide(header);
-        DrawText(dis->hDC, wideHdr.c_str(), (int)wideHdr.size(), &hdrRect,
-                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    }
-    catch (const std::string&) {}
+        std::string header = BuildMessageHeaderLine(msg);
+        SetTextColor(dis->hDC, GetAccentColor(selected));
 
-    int bodyTop = top + 13;
+        RECT hdrRect = {left, top, right, dis->rcItem.bottom - 2};
+        try
+        {
+            TString wideHdr = Utf8ToWide(header);
+            DrawText(dis->hDC, wideHdr.c_str(), (int)wideHdr.size(), &hdrRect,
+                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        catch (const std::string&) {}
+        bodyTop = top + 13;
+    }
+
     std::string body = BuildMessageBodyText(msg);
-    if (!body.empty() && bodyTop < dis->rcItem.bottom - 2)
+    if (!body.empty() && bodyTop < dis->rcItem.bottom - 1)
     {
         if (!msg.embeds.empty() && dis->rcItem.bottom - bodyTop > 10)
         {
-            RECT embRect = {left, bodyTop, right, dis->rcItem.bottom - 3};
+            RECT embRect = {left, bodyTop, right, dis->rcItem.bottom - 2};
             HBRUSH embBrush = CreateSolidBrush(GetEmbedBgColor(selected));
             FillRect(dis->hDC, &embRect, embBrush);
             DeleteObject(embBrush);
@@ -1235,7 +1308,7 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
 
         SelectObject(dis->hDC, UiFont ? UiFont : GetStockObject(SYSTEM_FONT));
         SetTextColor(dis->hDC, selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetFgColor());
-        RECT bodyRect = {left + 1, bodyTop, right - 1, dis->rcItem.bottom - 2};
+        RECT bodyRect = {left + 1, bodyTop, right - 1, dis->rcItem.bottom - 1};
         try
         {
             TString wideBody = Utf8ToWide(body);
@@ -1245,7 +1318,9 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
         catch (const std::string&) {}
     }
 
-    if (!selected)
+    bool nextStartsGroup = ((size_t)dis->itemID + 1 >= Messages.size()) ||
+                           Messages[(size_t)dis->itemID + 1].showAuthor;
+    if (!selected && nextStartsGroup)
     {
         HPEN pen = CreatePen(PS_SOLID, 1, GetEmbedBgColor(false));
         HPEN prevPen = (HPEN)SelectObject(dis->hDC, pen);
@@ -1256,6 +1331,26 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
     }
 
     SelectObject(dis->hDC, prevFont);
+}
+
+static std::string ExtractFirstUrlFromText(const std::string& text)
+{
+    size_t pos = text.find("https://");
+    size_t httpPos = text.find("http://");
+    if (pos == std::string::npos || (httpPos != std::string::npos && httpPos < pos))
+        pos = httpPos;
+    if (pos == std::string::npos) return "";
+
+    size_t endPos = pos;
+    while (endPos < text.size())
+    {
+        char c = text[endPos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == '<' || c == '>' || c == '"' || c == '\'')
+            break;
+        ++endPos;
+    }
+    return text.substr(pos, endPos - pos);
 }
 
 static void OnLeftSoftkey()
@@ -1271,20 +1366,14 @@ static void OnRightSoftkey()
 
     if (InChatView)
     {
-        bool hasReply = (SelectedMessageIdx >= 0 &&
-                         (size_t)SelectedMessageIdx < Messages.size() &&
-                         !Messages[SelectedMessageIdx].replyToId.empty());
-        bool hasAttachments = (SelectedMessageIdx >= 0 &&
-                               (size_t)SelectedMessageIdx < Messages.size() &&
-                               !Messages[SelectedMessageIdx].attachments.empty());
-
-        if (hasReply)
-            AppendMenu(menu, MF_STRING, ID_MENU_JUMP_REPLY, TEXT("Jump to reply"));
-        if (hasAttachments)
-            AppendMenu(menu, MF_STRING, ID_MENU_ATTACHMENTS, TEXT("Attachments"));
+        bool hasSelectedMsg = (SelectedMessageIdx >= 0 &&
+                               (size_t)SelectedMessageIdx < Messages.size());
+        if (hasSelectedMsg)
+            AppendMenu(menu, MF_STRING, ID_MENU_MSG_ACTIONS, TEXT("Message actions..."));
         AppendMenu(menu, MF_STRING, ID_MENU_INSERT_MENTION, TEXT("Insert @mention"));
         AppendMenu(menu, MF_STRING, ID_MENU_OLDER, TEXT("Older messages"));
-        AppendMenu(menu, MF_STRING, ID_MENU_NEWER, TEXT("Newer messages"));
+        if (HistoryPageOffset > 0)
+            AppendMenu(menu, MF_STRING, ID_MENU_NEWER, TEXT("Newer messages"));
         AppendMenu(menu, MF_STRING, ID_MENU_REFRESH, TEXT("Refresh"));
         AppendMenu(menu, MF_STRING, ID_MENU_TOGGLE_MARKDOWN,
                    UseMarkdown ? TEXT("Markdown: ON") : TEXT("Markdown: OFF"));
@@ -1369,6 +1458,34 @@ static bool RunCommandId(int cmdId)
     case ID_HK_RIGHT_F2:
         OnRightSoftkey();
         return true;
+    case ID_MENU_MSG_ACTIONS:
+        MenuOpen = false;
+        ShowSelectedMessageActionMenu();
+        return true;
+    case ID_MSG_ACT_REPLY:
+        MenuOpen = false;
+        StartSendChatMessage(true);
+        return true;
+    case ID_MSG_ACT_EDIT:
+        MenuOpen = false;
+        StartEditMessage();
+        return true;
+    case ID_MSG_ACT_DELETE:
+        MenuOpen = false;
+        StartDeleteMessage();
+        return true;
+    case ID_MSG_ACT_COPY:
+        MenuOpen = false;
+        CopySelectedMessageToBox();
+        return true;
+    case ID_MSG_ACT_MENTION:
+        MenuOpen = false;
+        MentionSelectedMessageAuthor();
+        return true;
+    case ID_MSG_ACT_URL:
+        MenuOpen = false;
+        ShowSelectedMessageUrls();
+        return true;
     case ID_MENU_JUMP_REPLY:
         MenuOpen = false;
         JumpToSelectedReply();
@@ -1384,7 +1501,10 @@ static bool RunCommandId(int cmdId)
     case ID_MENU_OLDER:
         MenuOpen = false;
         if (!Messages.empty())
+        {
+            HistoryPageOffset++;
             StartLoadMessages("before", Messages.front().id, false);
+        }
         else
             SetStatus("No older messages.");
         return true;
@@ -1406,13 +1526,17 @@ static bool RunCommandId(int cmdId)
         return true;
     case ID_MENU_REFRESH:
         MenuOpen = false;
+        HistoryPageOffset = 0;
         if (SelectedChannel >= 0) StartLoadMessages("", "", true);
         else StartLoadGuilds();
         return true;
     case ID_MENU_NEWER:
         MenuOpen = false;
         if (!Messages.empty())
+        {
+            if (HistoryPageOffset > 0) HistoryPageOffset--;
             StartLoadMessages("after", Messages.back().id, true);
+        }
         else
             SetStatus("No newer messages.");
         return true;
@@ -1436,17 +1560,24 @@ static bool RunCommandId(int cmdId)
         return true;
     case ID_OLDER:
         if (!Messages.empty())
+        {
+            HistoryPageOffset++;
             StartLoadMessages("before", Messages.front().id, false);
+        }
         else
             SetStatus("No older messages.");
         return true;
     case ID_NEWER:
         if (!Messages.empty())
+        {
+            if (HistoryPageOffset > 0) HistoryPageOffset--;
             StartLoadMessages("after", Messages.back().id, true);
+        }
         else
             SetStatus("No newer messages.");
         return true;
     case ID_REFRESH:
+        HistoryPageOffset = 0;
         if (SelectedChannel >= 0) StartLoadMessages("", "", true);
         else StartLoadGuilds();
         return true;
@@ -1546,6 +1677,7 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                     int cur = (int)SendMessage(MessageList, LB_GETCURSEL, 0, 0);
                     if (cur <= 0 && !Messages.empty())
                     {
+                        HistoryPageOffset++;
                         StartLoadMessages("before", Messages.front().id, false);
                         return 0;
                     }
@@ -1576,17 +1708,16 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
             }
             if (wParam == VK_LEFT)
             {
-                if (GuildList && IsWindowVisible(GuildList))
-                    SetFocus(GuildList);
+                if (ChannelList && IsWindowVisible(ChannelList))
+                    SetFocus(ChannelList);
                 return 0;
             }
             if (wParam == VK_RETURN)
             {
                 if (SelectedMessageIdx >= 0 &&
-                    (size_t)SelectedMessageIdx < Messages.size() &&
-                    !Messages[SelectedMessageIdx].attachments.empty())
+                    (size_t)SelectedMessageIdx < Messages.size())
                 {
-                    ShowSelectedMessageAttachments();
+                    ShowSelectedMessageActionMenu();
                     return 0;
                 }
                 if (MessageEdit && IsWindowVisible(MessageEdit))
@@ -1982,8 +2113,7 @@ static void ShowChat()
 
     UpdateSendControlsForSelectedChannel();
     UpdateSoftkeys();
-    if (!LoggedInUsername.empty())
-        SetStatus(LoggedInUsername);
+    UpdateDefaultStatusLine();
     if (GuildList) SetFocus(GuildList);
 }
 
@@ -2057,6 +2187,140 @@ static void JumpToSelectedReply()
     }
 
     StartLoadMessages("around", m.replyToId, false, m.replyToId);
+}
+
+static void CopySelectedMessageToBox()
+{
+    if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
+    {
+        SetStatus("No message selected.");
+        return;
+    }
+    const Message& m = Messages[SelectedMessageIdx];
+    if (m.content.empty())
+    {
+        SetStatus("Message has no text.");
+        return;
+    }
+    try
+    {
+        TString wide = Utf8ToWide(m.content);
+        SetWindowText(MessageEdit, wide.c_str());
+        SetFocus(MessageEdit);
+        int len = (int)wide.size();
+        SendMessage(MessageEdit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
+        SetStatus("Copied message text");
+    }
+    catch (const std::string&)
+    {
+        SetStatus("Copy failed.");
+    }
+}
+
+static void MentionSelectedMessageAuthor()
+{
+    if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
+    {
+        SetStatus("No message selected.");
+        return;
+    }
+    const Message& m = Messages[SelectedMessageIdx];
+    if (m.authorId.empty())
+    {
+        SetStatus("Author ID unavailable.");
+        return;
+    }
+    InsertTextAtMessageCaret("<@" + m.authorId + ">");
+}
+
+static void ShowSelectedMessageUrls()
+{
+    if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
+    {
+        SetStatus("No message selected.");
+        return;
+    }
+    const Message& m = Messages[SelectedMessageIdx];
+    std::string url = ExtractFirstUrlFromText(m.content);
+    if (url.empty())
+    {
+        SetStatus("No URL in message.");
+        return;
+    }
+    try
+    {
+        std::string prompt = "URL found:\r\n" + url +
+                             "\r\n\r\nCopy URL into message box?";
+        TString widePrompt = Utf8ToWide(prompt);
+        if (ShowSystemDialog(widePrompt.c_str(), TEXT("Message URL"),
+                             MB_YESNO | MB_ICONINFORMATION) == IDYES)
+        {
+            InsertTextAtMessageCaret(url);
+        }
+    }
+    catch (const std::string&)
+    {
+        SetStatus("URL display error.");
+    }
+}
+
+static void ShowSelectedMessageActionMenu()
+{
+    if (MainWindow == 0 || MenuOpen || !InChatView) return;
+    if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
+    {
+        SetStatus("Select a message first.");
+        return;
+    }
+
+    const Message& m = Messages[SelectedMessageIdx];
+    bool isOwnMessage = (!CurrentUserId.empty() && m.authorId == CurrentUserId);
+    bool hasUrl = !ExtractFirstUrlFromText(m.content).empty();
+
+    HMENU menu = CreatePopupMenu();
+    if (menu == 0) return;
+
+    AppendMenu(menu, MF_STRING, ID_MSG_ACT_REPLY, TEXT("Reply"));
+    if (!m.content.empty())
+        AppendMenu(menu, MF_STRING, ID_MSG_ACT_COPY, TEXT("Copy text to box"));
+    if (!m.authorId.empty())
+        AppendMenu(menu, MF_STRING, ID_MSG_ACT_MENTION, TEXT("Mention author"));
+    if (hasUrl)
+        AppendMenu(menu, MF_STRING, ID_MSG_ACT_URL, TEXT("Open/copy URL"));
+    if (!m.replyToId.empty())
+        AppendMenu(menu, MF_STRING, ID_MENU_JUMP_REPLY, TEXT("Jump to reply"));
+    if (!m.attachments.empty())
+        AppendMenu(menu, MF_STRING, ID_MENU_ATTACHMENTS, TEXT("Attachments"));
+
+    if (isOwnMessage || CurrentUserId.empty())
+    {
+        AppendMenu(menu, MF_SEPARATOR, 0, 0);
+        AppendMenu(menu, MF_STRING, ID_MSG_ACT_EDIT, TEXT("Edit message"));
+        AppendMenu(menu, MF_STRING, ID_MSG_ACT_DELETE, TEXT("Delete message"));
+    }
+
+    POINT pt;
+    RECT listRect;
+    if (MessageList != 0 && GetWindowRect(MessageList, &listRect))
+    {
+        pt.x = listRect.right - 2;
+        pt.y = listRect.bottom - 2;
+    }
+    else
+    {
+        RECT client;
+        GetClientRect(MainWindow, &client);
+        pt.x = client.right - 2;
+        pt.y = client.bottom - 2;
+        ClientToScreen(MainWindow, &pt);
+    }
+
+    MenuOpen = true;
+    TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+                   pt.x, pt.y, 0, MainWindow, 0);
+    MenuOpen = false;
+    DestroyMenu(menu);
+    UpdateSoftkeys();
 }
 
 static void ShowSelectedMessageAttachments()
@@ -2235,6 +2499,8 @@ static void PopulateMessageList(bool selectNewest,
         SelectedMessageIdx = -1;
         return;
     }
+
+    RecomputeAuthorClustering(Messages);
 
     if (selectNewest || SelectedMessageIdx < 0 ||
         (size_t)SelectedMessageIdx >= Messages.size())
@@ -2487,6 +2753,7 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                     msg.id = JsonString(item, "id", "");
                     msg.content = JsonString(item, "content", "");
                     msg.edited = (item.Get("edited_timestamp").GetType() == JsonValue::String);
+                    msg.showAuthor = true;
 
                     const JsonValue& author = item.Get("author");
                     msg.authorId = JsonString(author, "id", "");
@@ -2777,6 +3044,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
         Messages.clear();
         SelectedChannel = -1;
         SelectedMessageIdx = -1;
+        HistoryPageOffset = 0;
         SendMessage(ChannelList, CB_RESETCONTENT, 0, 0);
         SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
         size_t i = 0;
@@ -2817,7 +3085,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
         }
         else if (res->focusMessageId.empty())
         {
-            SetStatus(!LoggedInUsername.empty() ? LoggedInUsername : "Ready");
+            UpdateDefaultStatusLine();
         }
         delete res;
         return;
@@ -2829,6 +3097,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
             SetWindowText(MessageEdit, TEXT(""));
         bool shouldRefresh = RefreshAfterWrite;
         RefreshAfterWrite = false;
+        HistoryPageOffset = 0;
         delete res;
         if (shouldRefresh && SelectedChannel >= 0)
             StartLoadMessages("", "", true);
@@ -2892,6 +3161,7 @@ static void StartLoadChannels(int guildIndex)
     Messages.clear();
     SelectedChannel = -1;
     SelectedMessageIdx = -1;
+    HistoryPageOffset = 0;
     SendMessage(ChannelList, CB_RESETCONTENT, 0, 0);
     SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
     UpdateSendControlsForSelectedChannel();
@@ -3139,7 +3409,9 @@ static void Login()
 
         SetStatus("Connecting...");
         JsonValue me = DiscordApi(CurrentProxy, CurrentToken).Get("/users/@me");
+        CurrentUserId = JsonString(me, "id", "");
         LoggedInUsername = FetchLoggedInUserLabel(me);
+        HistoryPageOffset = 0;
 
         Storage::SaveProxy(CurrentProxy);
         Storage::SaveToken(CurrentToken);
@@ -3217,6 +3489,9 @@ static void StartEditMessage()
         }
         if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
             throw std::string("Select a message to edit.");
+        if (!CurrentUserId.empty() &&
+            Messages[SelectedMessageIdx].authorId != CurrentUserId)
+            throw std::string("You can only edit your own messages.");
         std::string content = ReadControlUtf8(MessageEdit);
         if (content.empty()) throw std::string("Enter replacement text.");
         std::string body = "{\"content\":" + JsonValue::StringifyString(content) + "}";
@@ -3241,6 +3516,9 @@ static void StartDeleteMessage()
         if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size() ||
             SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
             throw std::string("Select a message to delete.");
+        if (!CurrentUserId.empty() &&
+            Messages[SelectedMessageIdx].authorId != CurrentUserId)
+            throw std::string("You can only delete your own messages.");
         if (ShowSystemDialog(TEXT("Delete selected message?"),
                              TEXT("Discofi"), MB_YESNO | MB_ICONQUESTION) != IDYES)
             return;
@@ -3266,7 +3544,9 @@ static void Logout()
     {
         Storage::SaveToken("");
         CurrentToken = "";
+        CurrentUserId = "";
         LoggedInUsername = "";
+        HistoryPageOffset = 0;
         Messages.clear();
         Channels.clear();
         Guilds.clear();
@@ -3574,6 +3854,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             else if (LOWORD(wParam) == ID_CHANNELS)
             {
                 SelectedChannel = (int)SendMessage(ChannelList, CB_GETCURSEL, 0, 0);
+                HistoryPageOffset = 0;
                 UpdateSendControlsForSelectedChannel();
                 StartLoadMessages("", "", true);
             }
