@@ -1328,7 +1328,7 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                 }
                 if (wParam == VK_RETURN || wParam == VK_SPACE)
                 {
-                    SendMessage(hwnd, CB_SHOWDROPPOWN, TRUE, 0);
+                    SendMessage(hwnd, CB_SHOWDROPDOWN, TRUE, 0);
                     return 0;
                 }
             }
