@@ -474,10 +474,6 @@ static DetectedOsInfo DetectDeviceOsInfo()
     }
     else
     {
-        DWORD rawVer = GetVersion();
-        info.major = LOBYTE(LOWORD(rawVer));
-        info.minor = HIBYTE(LOWORD(rawVer));
-        info.build = HIWORD(rawVer);
         info.friendlyName = "GetVersionEx Failed - Pre-WM5.0 Safe Mode";
         info.isWm5OrLater = false;
     }
