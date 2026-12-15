@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <tchar.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 static std::basic_string<TCHAR> FilePath(const char* name)
 {
@@ -65,6 +67,31 @@ static void WriteSettingFile(const char* name, const std::string& value)
         throw std::string("Could not write settings file ") + name + ".";
 }
 
+static bool ParseBool01(const std::string& val, bool defVal)
+{
+    if (val == "1" || val == "true" || val == "TRUE") return true;
+    if (val == "0" || val == "false" || val == "FALSE") return false;
+    return defVal;
+}
+
+static void ApplySettingLine(const std::string& line, AppSettings& s)
+{
+    size_t eq = line.find('=');
+    if (eq == std::string::npos) return;
+
+    std::string key = line.substr(0, eq);
+    std::string val = line.substr(eq + 1);
+    while (!val.empty() && (val[val.size() - 1] == '\r' || val[val.size() - 1] == ' '))
+        val.erase(val.size() - 1);
+
+    if (key == "themeMode") s.themeMode = atoi(val.c_str());
+    else if (key == "use12hTime") s.use12hTime = ParseBool01(val, s.use12hTime);
+    else if (key == "autoSendTyping") s.autoSendTyping = ParseBool01(val, s.autoSendTyping);
+    else if (key == "sendReplyPing") s.sendReplyPing = ParseBool01(val, s.sendReplyPing);
+    else if (key == "useMarkdown") s.useMarkdown = ParseBool01(val, s.useMarkdown);
+    else if (key == "messageLoadCount") s.messageLoadCount = atoi(val.c_str());
+}
+
 namespace Storage
 {
     std::string LoadToken() { return ReadSettingFile("token.txt"); }
@@ -77,4 +104,56 @@ namespace Storage
     }
 
     void SaveProxy(const std::string& value) { WriteSettingFile("proxy.txt", value); }
+
+    AppSettings LoadSettings()
+    {
+        AppSettings s;
+        s.themeMode = 1;       // Dark default for WM2003SE contrast
+        s.use12hTime = false;
+        s.autoSendTyping = false;
+        s.sendReplyPing = true;
+        s.useMarkdown = true;
+        s.messageLoadCount = 12;
+
+        std::string raw = ReadSettingFile("settings.cfg");
+        size_t start = 0;
+        while (start < raw.size())
+        {
+            size_t nl = raw.find('\n', start);
+            if (nl == std::string::npos) nl = raw.size();
+            ApplySettingLine(raw.substr(start, nl - start), s);
+            start = nl + 1;
+        }
+
+        if (s.themeMode < 0 || s.themeMode > 2) s.themeMode = 1;
+        if (s.messageLoadCount < 1 || s.messageLoadCount > 25) s.messageLoadCount = 12;
+        return s;
+    }
+
+    void SaveSettings(const AppSettings& value)
+    {
+        int clampedCount = value.messageLoadCount;
+        if (clampedCount < 1) clampedCount = 1;
+        if (clampedCount > 25) clampedCount = 25;
+
+        int clampedTheme = value.themeMode;
+        if (clampedTheme < 0 || clampedTheme > 2) clampedTheme = 1;
+
+        char buf[256];
+        sprintf(buf,
+                "themeMode=%d\n"
+                "use12hTime=%d\n"
+                "autoSendTyping=%d\n"
+                "sendReplyPing=%d\n"
+                "useMarkdown=%d\n"
+                "messageLoadCount=%d\n",
+                clampedTheme,
+                value.use12hTime ? 1 : 0,
+                value.autoSendTyping ? 1 : 0,
+                value.sendReplyPing ? 1 : 0,
+                value.useMarkdown ? 1 : 0,
+                clampedCount);
+
+        WriteSettingFile("settings.cfg", std::string(buf));
+    }
 }
