@@ -390,6 +390,9 @@ static void OnChannelSelectionChanged();
 
 static TString Utf8ToWide(const std::string& input);
 static std::string WideToUtf8(const TString& input);
+static std::string BuildMessageListLine(const Message& msg);
+static std::string BuildStylizedMessageListLine(const Message& msg);
+static std::string FormatMessageListEntry(const Message& msg, bool wm5Plus);
 
 static DetectedOsInfo DetectDeviceOsInfo()
 {
