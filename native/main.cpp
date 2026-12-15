@@ -377,9 +377,9 @@ static void UpdateSendControlsForSelectedChannel();
 static void PersistCurrentSettings();
 static void OnChannelSelectionChanged();
 
-// Checks for known Windows Mobile 5.0+ kernel versions (CE 5.1 = WM5.0, CE 5.2 = WM6.x).
-// Any older OS (such as WM2003SE on CE 4.21) or unknown version returns false so we safely
-// keep the WM2003SE message formatting.
+// Checks for known Windows Mobile 5.0+ kernel versions (CE 5.1 = WM5.0, CE 5.2 = WM6.x,
+// or dwMajorVersion >= 6 if reported). Any older OS (such as WM2003SE on CE 4.21) or
+// unrecognized/error return falls back to false (WM2003SE formatting).
 static bool IsWindowsMobile5OrLater()
 {
     OSVERSIONINFO osvi;
@@ -393,6 +393,9 @@ static bool IsWindowsMobile5OrLater()
     {
         return true;
     }
+
+    if (osvi.dwMajorVersion >= 6 && osvi.dwMajorVersion <= 10)
+        return true;
 
     return false;
 }
@@ -811,6 +814,23 @@ static void DrawActionButton(const DRAWITEMSTRUCT* dis)
     SelectObject(dis->hDC, prevFont);
 }
 
+static int MeasureSegmentHeight(HDC hdc, HFONT font, const TCHAR* text,
+                                int len, int availW)
+{
+    if (hdc == 0 || text == 0 || len <= 0) return 16;
+    HFONT oldFont = font ? (HFONT)SelectObject(hdc, font) : 0;
+    RECT rcCalc;
+    rcCalc.left = 0;
+    rcCalc.top = 0;
+    rcCalc.right = availW;
+    rcCalc.bottom = 0;
+    DrawText(hdc, text, len, &rcCalc,
+             DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    if (oldFont) SelectObject(hdc, oldFont);
+    int h = rcCalc.bottom - rcCalc.top;
+    return (h < 14) ? 14 : h;
+}
+
 static int ComputeWrappedMessageHeight(HWND listHwnd, int itemIndex)
 {
     int baseHeight = 18;
@@ -824,28 +844,34 @@ static int ComputeWrappedMessageHeight(HWND listHwnd, int itemIndex)
     if (availW < 40) availW = 80;
 
     HDC hdc = GetDC(listHwnd);
-    HFONT font = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
-    HFONT oldFont = hdc ? (HFONT)SelectObject(hdc, font) : 0;
-
-    RECT rcCalc;
-    rcCalc.left = 0;
-    rcCalc.top = 0;
-    rcCalc.right = availW;
-    rcCalc.bottom = 0;
+    HFONT bodyFont = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
+    HFONT headerFont = UiBoldFont ? UiBoldFont : bodyFont;
 
     const TString& line = WrappedMessageLines[itemIndex];
-    if (hdc && !line.empty())
+    int totalH = 0;
+    size_t nlPos = line.find(TEXT('\n'));
+    if (nlPos != TString::npos && IsWindowsMobile5OrLater())
     {
-        DrawText(hdc, line.c_str(), (int)line.size(), &rcCalc,
-                 DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        totalH += MeasureSegmentHeight(hdc, headerFont, line.c_str(),
+                                       (int)nlPos, availW);
+        int bodyStart = (int)nlPos + 1;
+        int bodyLen = (int)line.size() - bodyStart;
+        if (bodyLen > 0)
+            totalH += MeasureSegmentHeight(hdc, bodyFont,
+                                           line.c_str() + bodyStart,
+                                           bodyLen, availW);
+    }
+    else
+    {
+        totalH = MeasureSegmentHeight(hdc, bodyFont, line.c_str(),
+                                      (int)line.size(), availW);
     }
 
-    if (hdc && oldFont) SelectObject(hdc, oldFont);
     if (hdc) ReleaseDC(listHwnd, hdc);
 
-    int h = (rcCalc.bottom - rcCalc.top) + 4;
+    int h = totalH + 4;
     if (h < baseHeight) h = baseHeight;
-    if (h > 220) h = 220;
+    if (h > 260) h = 260;
     return h;
 }
 
@@ -884,8 +910,9 @@ static void DrawWrappedMessageItem(const DRAWITEMSTRUCT* dis)
     SetBkMode(dis->hDC, TRANSPARENT);
     SetTextColor(dis->hDC, fg);
 
-    HFONT font = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
-    HFONT oldFont = (HFONT)SelectObject(dis->hDC, font);
+    HFONT bodyFont = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
+    HFONT headerFont = UiBoldFont ? UiBoldFont : bodyFont;
+    HFONT oldFont = (HFONT)SelectObject(dis->hDC, bodyFont);
 
     RECT rcText = dis->rcItem;
     rcText.left += 3;
@@ -894,7 +921,39 @@ static void DrawWrappedMessageItem(const DRAWITEMSTRUCT* dis)
     rcText.bottom -= 1;
 
     const TString& line = WrappedMessageLines[idx];
-    if (!line.empty())
+    size_t nlPos = line.find(TEXT('\n'));
+    if (nlPos != TString::npos && IsWindowsMobile5OrLater())
+    {
+        int availW = rcText.right - rcText.left;
+        if (availW < 20) availW = 20;
+
+        SelectObject(dis->hDC, headerFont);
+        COLORREF headerColor = selected
+            ? RGB(255, 255, 255)
+            : ((ThemeMode == THEME_BLACK) ? RGB(130, 185, 255)
+                : (ThemeMode == THEME_DARK) ? RGB(145, 190, 255)
+                : GetSysColor(COLOR_HIGHLIGHT));
+        SetTextColor(dis->hDC, headerColor);
+
+        RECT rcHeader = rcText;
+        DrawText(dis->hDC, line.c_str(), (int)nlPos, &rcHeader,
+                 DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        int headerH = MeasureSegmentHeight(dis->hDC, headerFont, line.c_str(),
+                                           (int)nlPos, availW);
+
+        SelectObject(dis->hDC, bodyFont);
+        SetTextColor(dis->hDC, fg);
+        RECT rcBody = rcText;
+        rcBody.top += headerH;
+        int bodyStart = (int)nlPos + 1;
+        int bodyLen = (int)line.size() - bodyStart;
+        if (bodyLen > 0)
+        {
+            DrawText(dis->hDC, line.c_str() + bodyStart, bodyLen, &rcBody,
+                     DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+        }
+    }
+    else if (!line.empty())
     {
         DrawText(dis->hDC, line.c_str(), (int)line.size(), &rcText,
                  DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
@@ -1368,18 +1427,17 @@ static std::string BuildMessageListLine(const Message& msg)
 
 static std::string BuildStylizedMessageListLine(const Message& msg)
 {
-    std::string line = "[" + msg.author + "]";
+    std::string header = "[" + msg.author + "]";
     std::string timeStr = FormatSnowflakeTime(msg.id);
     if (!timeStr.empty())
-        line += " @ " + timeStr;
+        header += " @ " + timeStr;
     if (!msg.replyToId.empty())
     {
-        line += msg.replyAuthor.empty()
+        header += msg.replyAuthor.empty()
             ? " | Reply"
             : (" | Reply to @" + msg.replyAuthor);
     }
-    line += " -> " + FormatDisplayBody(msg);
-    return line;
+    return header + "\n  " + FormatDisplayBody(msg);
 }
 
 static std::string FormatMessageListEntry(const Message& msg)
@@ -1836,19 +1894,6 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
             CycleFocus(FALSE);
             return 0;
         }
-        if (wParam == VK_RETURN)
-        {
-            if (hwnd == ProxyEdit || hwnd == TokenEdit)
-            {
-                Login();
-                return 0;
-            }
-            if (hwnd == MessageEdit)
-            {
-                StartSendChatMessage(false);
-                return 0;
-            }
-        }
     }
 
     if (hwnd == ProxyEdit && OrigProxyEditProc)
@@ -2088,16 +2133,8 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
                 SendMessage(focused, BM_CLICK, 0, 0);
             return true;
         }
-        if (key == VK_RETURN && (focused == ProxyEdit || focused == TokenEdit))
-        {
-            Login();
-            return true;
-        }
-        if (key == VK_RETURN && focused == MessageEdit)
-        {
-            StartSendChatMessage(false);
-            return true;
-        }
+        if (IsEditControl(focused))
+            return false;
     }
 
     if (key == VK_UP)
