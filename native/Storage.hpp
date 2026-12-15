@@ -11,6 +11,7 @@ struct AppSettings
     bool sendReplyPing;
     bool useMarkdown;
     int messageLoadCount;
+    bool checkUpdateBeforeLogin;
 };
 
 namespace Storage
