@@ -1274,10 +1274,32 @@ static std::string BuildMessageBodyText(const Message& msg)
     return body;
 }
 
+static COLORREF GetReadableListFgColor(bool selected)
+{
+    if (selected)
+    {
+        if (ThemeMode == THEME_BLACK) return RGB(255, 255, 255);
+        if (ThemeMode == THEME_DARK)  return RGB(255, 255, 255);
+        return GetSysColor(COLOR_HIGHLIGHTTEXT);
+    }
+    return GetFgColor();
+}
+
+static COLORREF GetReadableListBgColor(bool selected)
+{
+    if (selected)
+    {
+        if (ThemeMode == THEME_BLACK) return RGB(38, 68, 124);
+        if (ThemeMode == THEME_DARK)  return RGB(55, 85, 145);
+        return GetSysColor(COLOR_HIGHLIGHT);
+    }
+    return GetBgColor();
+}
+
 static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
 {
     if (maxWidth < 24) maxWidth = 24;
-    int innerW = maxWidth - 8;
+    int innerW = maxWidth - 10;
     if (innerW < 16) innerW = 16;
 
     int hdrH = 0;
@@ -1292,7 +1314,7 @@ static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
         DrawText(hdc, wideHeader.c_str(), (int)wideHeader.size(), &hdrRc,
                  DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
         hdrH = hdrRc.bottom - hdrRc.top;
-        if (hdrH < 12) hdrH = 12;
+        if (hdrH < 13) hdrH = 13;
     }
 
     SelectObject(hdc, UiFont ? UiFont : GetStockObject(SYSTEM_FONT));
@@ -1304,16 +1326,18 @@ static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
         RECT bodyRc = {0, 0, innerW, 0};
         DrawText(hdc, wideBody.c_str(), (int)wideBody.size(), &bodyRc,
                  DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-        bodyH = bodyRc.bottom - bodyRc.top + 1;
+        bodyH = bodyRc.bottom - bodyRc.top + 2;
     }
 
     SelectObject(hdc, prevFont);
 
-    int total = (msg.showAuthor ? 3 : 1) + hdrH + bodyH + 3;
-    if (!msg.embeds.empty()) total += 3;
-    int minH = msg.showAuthor ? 24 : 15;
+    int topPad = msg.showAuthor ? 3 : 2;
+    int gapAfterHdr = msg.showAuthor ? 2 : 0;
+    int total = topPad + hdrH + gapAfterHdr + bodyH + 4;
+    if (!msg.embeds.empty()) total += 4;
+    int minH = msg.showAuthor ? 26 : 16;
     if (total < minH) total = minH;
-    if (total > 136) total = 136;
+    if (total > 240) total = 240;
     return total;
 }
 
@@ -1325,7 +1349,7 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
     const Message& msg = Messages[dis->itemID];
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
 
-    COLORREF bg = selected ? GetSysColor(COLOR_HIGHLIGHT) : GetBgColor();
+    COLORREF bg = GetReadableListBgColor(selected);
     HBRUSH hbr = CreateSolidBrush(bg);
     FillRect(dis->hDC, &dis->rcItem, hbr);
     DeleteObject(hbr);
@@ -1334,26 +1358,32 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
 
     int left = dis->rcItem.left + 4;
     int right = dis->rcItem.right - 4;
-    int top = dis->rcItem.top + (msg.showAuthor ? 2 : 1);
+    int top = dis->rcItem.top + (msg.showAuthor ? 3 : 2);
+    int bodyTop = top;
 
     HFONT prevFont = (HFONT)SelectObject(
         dis->hDC, UiBoldFont ? UiBoldFont : GetStockObject(SYSTEM_FONT));
 
-    int bodyTop = top;
     if (msg.showAuthor)
     {
         std::string header = BuildMessageHeaderLine(msg);
         SetTextColor(dis->hDC, GetAccentColor(selected));
 
         RECT hdrRect = {left, top, right, dis->rcItem.bottom - 2};
+        RECT calcHdr = {0, 0, (right - left > 16) ? (right - left) : 16, 0};
+        int hdrH = 13;
         try
         {
             TString wideHdr = Utf8ToWide(header);
+            DrawText(dis->hDC, wideHdr.c_str(), (int)wideHdr.size(), &calcHdr,
+                     DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+            if (calcHdr.bottom - calcHdr.top > hdrH)
+                hdrH = calcHdr.bottom - calcHdr.top;
             DrawText(dis->hDC, wideHdr.c_str(), (int)wideHdr.size(), &hdrRect,
                      DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
         catch (const std::string&) {}
-        bodyTop = top + 13;
+        bodyTop = top + hdrH + 2;
     }
 
     std::string body = BuildMessageBodyText(msg);
@@ -1368,7 +1398,7 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
         }
 
         SelectObject(dis->hDC, UiFont ? UiFont : GetStockObject(SYSTEM_FONT));
-        SetTextColor(dis->hDC, selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetFgColor());
+        SetTextColor(dis->hDC, GetReadableListFgColor(selected));
         RECT bodyRect = {left + 1, bodyTop, right - 1, dis->rcItem.bottom - 1};
         try
         {
@@ -3678,27 +3708,31 @@ static void Layout(HWND window)
     GetClientRect(window, &client);
     int width = client.right - client.left;
     int height = client.bottom - client.top;
+    if (width < 20 || height < 20) return;
+
     int margin = 2;
+    int innerW = width - margin * 2;
+    if (innerW < 12) innerW = 12;
 
     if (!InChatView)
     {
-        int btnW = (width - margin * 2 - 2) / 2;
-        int y = 3;
-        MoveWindow(ProxyLabel, margin, y, width - margin * 2, 12, TRUE);
+        int btnW = (innerW - 2) / 2;
+        int y = 2;
+        MoveWindow(ProxyLabel, margin, y, innerW, 12, TRUE);
         y += 13;
-        MoveWindow(ProxyEdit, margin, y, width - margin * 2, 16, TRUE);
+        MoveWindow(ProxyEdit, margin, y, innerW, 16, TRUE);
+        y += 18;
+        MoveWindow(TokenLabel, margin, y, innerW, 12, TRUE);
+        y += 13;
+        MoveWindow(TokenEdit, margin, y, innerW, 16, TRUE);
         y += 19;
-        MoveWindow(TokenLabel, margin, y, width - margin * 2, 12, TRUE);
-        y += 13;
-        MoveWindow(TokenEdit, margin, y, width - margin * 2, 16, TRUE);
-        y += 20;
         MoveWindow(ImportTokenButton, margin, y, btnW, 17, TRUE);
         MoveWindow(LoginButton, margin + btnW + 2, y,
-                   width - margin - (margin + btnW + 2), 17, TRUE);
-        y += 20;
+                   innerW - btnW - 2, 17, TRUE);
+        y += 19;
         int statusH = height - y - 2;
-        if (statusH < 14) statusH = 14;
-        MoveWindow(StatusText, margin, y, width - margin * 2, statusH, TRUE);
+        if (statusH < 0) statusH = 0;
+        MoveWindow(StatusText, margin, y, innerW, statusH, TRUE);
         return;
     }
 
@@ -3709,30 +3743,32 @@ static void Layout(HWND window)
     int gap = 1;
 
     int y = 1;
-    MoveWindow(GuildList, margin, y, width - margin * 2, comboH, TRUE);
+    MoveWindow(GuildList, margin, y, innerW, comboH, TRUE);
     y += comboH + gap;
-    MoveWindow(ChannelList, margin, y, width - margin * 2, comboH, TRUE);
+    MoveWindow(ChannelList, margin, y, innerW, comboH, TRUE);
     y += comboH + gap;
-    MoveWindow(StatusText, margin, y, width - margin * 2, statusH, TRUE);
+    MoveWindow(StatusText, margin, y, innerW, statusH, TRUE);
     y += statusH + gap;
 
     int bottomBarH = editH + btnH + gap * 2 + 1;
+    int editY = height - bottomBarH - gap;
+    if (editY < y + 8) editY = y + 8;
+
     int msgTop = y;
-    int msgH = height - msgTop - bottomBarH;
-    if (msgH < 36) msgH = 36;
+    int msgH = editY - gap - msgTop;
+    if (msgH < 0) msgH = 0;
 
-    MoveWindow(MessageList, margin, msgTop, width - margin * 2, msgH, TRUE);
-
-    int editY = msgTop + msgH + gap;
-    MoveWindow(MessageEdit, margin, editY, width - margin * 2, editH, TRUE);
+    MoveWindow(MessageList, margin, msgTop, innerW, msgH, TRUE);
+    MoveWindow(MessageEdit, margin, editY, innerW, editH, TRUE);
 
     int rowY = editY + editH + gap + 1;
-    int quarterW = (width - margin * 2 - gap * 3) / 4;
+    int quarterW = (innerW - gap * 3) / 4;
+    if (quarterW < 8) quarterW = 8;
     MoveWindow(SendButton, margin, rowY, quarterW, btnH, TRUE);
     MoveWindow(ReplyButton, margin + quarterW + gap, rowY, quarterW, btnH, TRUE);
     MoveWindow(EditButton, margin + (quarterW + gap) * 2, rowY, quarterW, btnH, TRUE);
     MoveWindow(DeleteButton, margin + (quarterW + gap) * 3, rowY,
-               width - margin - (margin + (quarterW + gap) * 3), btnH, TRUE);
+               innerW - (quarterW + gap) * 3, btnH, TRUE);
 }
 
 static void AttachButtonSubclass(HWND btn)
