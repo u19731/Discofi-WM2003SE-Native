@@ -1406,7 +1406,7 @@ static std::string ExtractFirstUrlFromText(const std::string& text)
     while (endPos < text.size())
     {
         char c = text[endPos];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
             c == '<' || c == '>' || c == '"' || c == '\'')
             break;
         ++endPos;
@@ -3115,7 +3115,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
         UpdatingLists = true;
         Channels = res->channels;
         Messages.clear();
-        LastSeenMessageId.clear();
+        LastSeenMessageId.erase();
         SelectedChannel = -1;
         SelectedMessageIdx = -1;
         HistoryPageOffset = 0;
@@ -3248,7 +3248,7 @@ static void StartLoadChannels(int guildIndex)
     SelectedGuild = guildIndex;
     Channels.clear();
     Messages.clear();
-    LastSeenMessageId.clear();
+    LastSeenMessageId.erase();
     SelectedChannel = -1;
     SelectedMessageIdx = -1;
     HistoryPageOffset = 0;
@@ -3644,7 +3644,7 @@ static void Logout()
         CurrentToken = "";
         CurrentUserId = "";
         LoggedInUsername = "";
-        LastSeenMessageId.clear();
+        LastSeenMessageId.erase();
         HistoryPageOffset = 0;
         Messages.clear();
         Channels.clear();
@@ -3953,7 +3953,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
             else if (LOWORD(wParam) == ID_CHANNELS)
             {
                 SelectedChannel = (int)SendMessage(ChannelList, CB_GETCURSEL, 0, 0);
-                LastSeenMessageId.clear();
+                LastSeenMessageId.erase();
                 HistoryPageOffset = 0;
                 UpdateSendControlsForSelectedChannel();
                 StartLoadMessages("", "", true);
