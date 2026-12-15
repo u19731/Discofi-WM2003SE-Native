@@ -26,6 +26,12 @@ type_info::~type_info() {}
 #ifndef LBS_NOINTEGRALHEIGHT
 #define LBS_NOINTEGRALHEIGHT 0x0100L
 #endif
+#ifndef LBS_OWNERDRAWVARIABLE
+#define LBS_OWNERDRAWVARIABLE 0x0020L
+#endif
+#ifndef TBSTYLE_LIST
+#define TBSTYLE_LIST 0x1000
+#endif
 #ifndef VK_TSOFT1
 #define VK_TSOFT1 0x70
 #endif
@@ -49,6 +55,9 @@ type_info::~type_info() {}
 #endif
 #ifndef TBIF_TEXT
 #define TBIF_TEXT 0x00000002
+#endif
+#ifndef TBIF_STATE
+#define TBIF_STATE 0x00000004
 #endif
 #ifndef SHCMBM_OVERRIDEKEY
 #define SHCMBM_OVERRIDEKEY (WM_USER + 403)
@@ -308,6 +317,7 @@ static std::string LoggedInUsername;
 static std::vector<Guild> Guilds;
 static std::vector<Channel> Channels;
 static std::vector<Message> Messages;
+static std::vector<TString> WrappedMessageLines;
 static int SelectedGuild = 0;
 static int SelectedChannel = -1;
 static int SelectedMessageIdx = -1;
@@ -776,6 +786,104 @@ static void DrawActionButton(const DRAWITEMSTRUCT* dis)
              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     SelectObject(dis->hDC, prevFont);
+}
+
+static int ComputeWrappedMessageHeight(HWND listHwnd, int itemIndex)
+{
+    int baseHeight = 18;
+    if (listHwnd == 0 || itemIndex < 0 ||
+        (size_t)itemIndex >= WrappedMessageLines.size())
+        return baseHeight;
+
+    RECT rcClient;
+    GetClientRect(listHwnd, &rcClient);
+    int availW = (rcClient.right - rcClient.left) - GetSystemMetrics(SM_CXVSCROLL) - 8;
+    if (availW < 40) availW = 80;
+
+    HDC hdc = GetDC(listHwnd);
+    HFONT font = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
+    HFONT oldFont = hdc ? (HFONT)SelectObject(hdc, font) : 0;
+
+    RECT rcCalc;
+    rcCalc.left = 0;
+    rcCalc.top = 0;
+    rcCalc.right = availW;
+    rcCalc.bottom = 0;
+
+    const TString& line = WrappedMessageLines[itemIndex];
+    if (hdc && !line.empty())
+    {
+        DrawText(hdc, line.c_str(), (int)line.size(), &rcCalc,
+                 DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    }
+
+    if (hdc && oldFont) SelectObject(hdc, oldFont);
+    if (hdc) ReleaseDC(listHwnd, hdc);
+
+    int h = (rcCalc.bottom - rcCalc.top) + 4;
+    if (h < baseHeight) h = baseHeight;
+    if (h > 140) h = 140;
+    return h;
+}
+
+static void RefreshWrappedMessageHeights()
+{
+    if (MessageList == 0 || !IsWindow(MessageList)) return;
+    int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
+    for (int i = 0; i < count; ++i)
+    {
+        int h = ComputeWrappedMessageHeight(MessageList, i);
+        SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)i, (LPARAM)h);
+    }
+    InvalidateRect(MessageList, 0, TRUE);
+}
+
+static void DrawWrappedMessageItem(const DRAWITEMSTRUCT* dis)
+{
+    if (dis == 0 || dis->itemID == (UINT)-1) return;
+    int idx = (int)dis->itemData;
+    if (idx < 0 || (size_t)idx >= WrappedMessageLines.size()) return;
+
+    bool selected = ((dis->itemState & ODS_SELECTED) != 0);
+    COLORREF bg = selected ? GetFocusedButtonBgColor() : GetBgColor();
+    COLORREF fg = selected
+        ? RGB(255, 255, 255)
+        : EnsureContrastingFg(GetFgColor(), bg);
+
+    HBRUSH hbr = CreateSolidBrush(bg);
+    FillRect(dis->hDC, &dis->rcItem, hbr);
+    DeleteObject(hbr);
+
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, fg);
+
+    HFONT font = UiFont ? UiFont : (HFONT)GetStockObject(SYSTEM_FONT);
+    HFONT oldFont = (HFONT)SelectObject(dis->hDC, font);
+
+    RECT rcText = dis->rcItem;
+    rcText.left += 3;
+    rcText.right -= 3;
+    rcText.top += 2;
+    rcText.bottom -= 1;
+
+    const TString& line = WrappedMessageLines[idx];
+    if (!line.empty())
+    {
+        DrawText(dis->hDC, line.c_str(), (int)line.size(), &rcText,
+                 DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+    }
+
+    if (!selected)
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(65, 68, 74));
+        HPEN oldPen = (HPEN)SelectObject(dis->hDC, pen);
+        MoveToEx(dis->hDC, dis->rcItem.left + 2, dis->rcItem.bottom - 1, 0);
+        LineTo(dis->hDC, dis->rcItem.right - 2, dis->rcItem.bottom - 1);
+        SelectObject(dis->hDC, oldPen);
+        DeleteObject(pen);
+    }
+
+    SelectObject(dis->hDC, oldFont);
 }
 
 static int ShowSystemDialog(const TCHAR* text, const TCHAR* caption, UINT type)
@@ -1743,24 +1851,29 @@ static void SetSoftkeyOverrides(HWND window, bool enabled)
     }
 }
 
-static void SetMenuBarButtonLabel(HWND menuBar, int index, int cmdId,
-                                  const TCHAR* text)
+static void ApplySoftkeyLabel(HWND menuBar, int index, int cmdId,
+                             const TCHAR* text)
 {
     if (menuBar == 0) return;
 
-    TBBUTTON tb;
-    ZeroMemory(&tb, sizeof(tb));
-    tb.iBitmap = I_IMAGENONE;
-    tb.idCommand = cmdId;
-    tb.fsState = TBSTATE_ENABLED;
-    tb.fsStyle = TBSTYLE_BUTTON | TBSTYLE_AUTOSIZE;
-    tb.iString = (INT_PTR)text;
-    SendMessage(menuBar, TB_INSERTBUTTON, (WPARAM)index, (LPARAM)&tb);
+    int existingCount = (int)SendMessage(menuBar, TB_BUTTONCOUNT, 0, 0);
+    if (existingCount <= index)
+    {
+        TBBUTTON tb;
+        ZeroMemory(&tb, sizeof(tb));
+        tb.iBitmap = I_IMAGENONE;
+        tb.idCommand = cmdId;
+        tb.fsState = TBSTATE_ENABLED;
+        tb.fsStyle = TBSTYLE_BUTTON | TBSTYLE_AUTOSIZE;
+        tb.iString = (INT_PTR)text;
+        SendMessage(menuBar, TB_INSERTBUTTON, (WPARAM)index, (LPARAM)&tb);
+    }
 
     TBBUTTONINFO tbi;
     ZeroMemory(&tbi, sizeof(tbi));
     tbi.cbSize = sizeof(tbi);
-    tbi.dwMask = TBIF_TEXT;
+    tbi.dwMask = TBIF_TEXT | TBIF_STATE;
+    tbi.fsState = TBSTATE_ENABLED;
     tbi.pszText = (LPTSTR)text;
     SendMessage(menuBar, TB_SETBUTTONINFO, (WPARAM)cmdId, (LPARAM)&tbi);
 }
@@ -1779,8 +1892,11 @@ static void SetupSmartphoneSoftkeys(HWND window)
         if (SHCreateMenuBar(&mbi))
         {
             MenuBarHwnd = mbi.hwndMB;
-            SetMenuBarButtonLabel(MenuBarHwnd, 0, ID_SOFT_LEFT, TEXT("Exit"));
-            SetMenuBarButtonLabel(MenuBarHwnd, 1, ID_SOFT_RIGHT, TEXT("Menu"));
+            LONG style = GetWindowLong(MenuBarHwnd, GWL_STYLE);
+            SetWindowLong(MenuBarHwnd, GWL_STYLE, style | TBSTYLE_LIST);
+            ApplySoftkeyLabel(MenuBarHwnd, 0, ID_SOFT_LEFT, TEXT("Exit"));
+            ApplySoftkeyLabel(MenuBarHwnd, 1, ID_SOFT_RIGHT, TEXT("Menu"));
+            SendMessage(MenuBarHwnd, TB_AUTOSIZE, 0, 0);
         }
     }
 
@@ -1811,16 +1927,11 @@ static void UpdateSoftkeys()
 {
     if (MenuBarHwnd != 0)
     {
-        TBBUTTONINFO tbi;
-        ZeroMemory(&tbi, sizeof(tbi));
-        tbi.cbSize = sizeof(tbi);
-        tbi.dwMask = TBIF_TEXT;
-        tbi.pszText = (LPTSTR)TEXT("Exit");
-        SendMessage(MenuBarHwnd, TB_SETBUTTONINFO, (WPARAM)ID_SOFT_LEFT,
-                    (LPARAM)&tbi);
-        tbi.pszText = (LPTSTR)TEXT("Menu");
-        SendMessage(MenuBarHwnd, TB_SETBUTTONINFO, (WPARAM)ID_SOFT_RIGHT,
-                    (LPARAM)&tbi);
+        LONG style = GetWindowLong(MenuBarHwnd, GWL_STYLE);
+        SetWindowLong(MenuBarHwnd, GWL_STYLE, style | TBSTYLE_LIST);
+        ApplySoftkeyLabel(MenuBarHwnd, 0, ID_SOFT_LEFT, TEXT("Exit"));
+        ApplySoftkeyLabel(MenuBarHwnd, 1, ID_SOFT_RIGHT, TEXT("Menu"));
+        SendMessage(MenuBarHwnd, TB_AUTOSIZE, 0, 0);
 
         ShowWindow(MenuBarHwnd, SW_SHOW);
         InvalidateRect(MenuBarHwnd, 0, TRUE);
@@ -1834,6 +1945,7 @@ static void ForceFullScreenRedraw()
     EnsureTaskbarVisible(MainWindow);
     ApplyFontsToControls();
     Layout(MainWindow);
+    RefreshWrappedMessageHeights();
     UpdateSoftkeys();
     RedrawWindow(MainWindow, 0, 0,
                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -2035,6 +2147,7 @@ static void ShowChat()
     ShowWindow(LogoutButton, SW_HIDE);
 
     Layout(MainWindow);
+    RefreshWrappedMessageHeights();
     UpdateSendControlsForSelectedChannel();
     UpdateSoftkeys();
     UpdateDefaultStatusLine();
@@ -2199,7 +2312,6 @@ static void ShowSelectedMessageActionMenu()
     }
 
     const Message& m = Messages[SelectedMessageIdx];
-    bool isOwnMessage = (!CurrentUserId.empty() && m.authorId == CurrentUserId);
     bool hasUrl = !ExtractFirstUrlFromText(m.content).empty();
 
     HMENU menu = CreatePopupMenu();
@@ -2216,13 +2328,6 @@ static void ShowSelectedMessageActionMenu()
         AppendMenu(menu, MF_STRING, ID_MENU_JUMP_REPLY, TEXT("Jump to reply"));
     if (!m.attachments.empty())
         AppendMenu(menu, MF_STRING, ID_MENU_ATTACHMENTS, TEXT("Attachments"));
-
-    if (isOwnMessage || CurrentUserId.empty())
-    {
-        AppendMenu(menu, MF_SEPARATOR, 0, 0);
-        AppendMenu(menu, MF_STRING, ID_MSG_ACT_EDIT, TEXT("Edit message"));
-        AppendMenu(menu, MF_STRING, ID_MSG_ACT_DELETE, TEXT("Delete message"));
-    }
 
     POINT pt;
     RECT listRect;
@@ -2420,6 +2525,7 @@ static void PopulateMessageList(bool selectNewest,
     if (MessageList == 0 || !IsWindow(MessageList)) return;
     Layout(MainWindow);
     SendMessage(MessageList, LB_RESETCONTENT, 0, 0);
+    WrappedMessageLines.clear();
 
     if (Messages.empty())
     {
@@ -2440,14 +2546,17 @@ static void PopulateMessageList(bool selectNewest,
     for (idx = 0; idx < Messages.size(); ++idx)
     {
         std::string line = BuildMessageListLine(Messages[idx]);
-        try
+        TString wideLine;
+        try { wideLine = Utf8ToWide(line); }
+        catch (const std::string&) { wideLine = TEXT("(message)"); }
+        WrappedMessageLines.push_back(wideLine);
+
+        int itemPos = (int)SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)idx);
+        if (itemPos >= 0)
         {
-            TString wideLine = Utf8ToWide(line);
-            SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)wideLine.c_str());
-        }
-        catch (const std::string&)
-        {
-            SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)TEXT("(message)"));
+            SendMessage(MessageList, LB_SETITEMDATA, (WPARAM)itemPos, (LPARAM)idx);
+            int h = ComputeWrappedMessageHeight(MessageList, itemPos);
+            SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)itemPos, (LPARAM)h);
         }
     }
 
@@ -2466,7 +2575,7 @@ static void PopulateMessageList(bool selectNewest,
         SendMessage(MessageList, LB_SETCURSEL, (WPARAM)target, 0);
         if (selectNewest)
         {
-            int topIdx = count - 4;
+            int topIdx = count - 3;
             if (topIdx < 0) topIdx = 0;
             SendMessage(MessageList, LB_SETTOPINDEX, (WPARAM)topIdx, 0);
         }
@@ -2780,18 +2889,6 @@ static DWORD WINAPI AsyncWorkerProc(LPVOID param)
                          args->body);
                 res->ok = true;
             }
-            else if (args->op == ASYNC_EDIT)
-            {
-                api.Patch(std::string("/channels/") + args->channelId + "/messages/" +
-                          args->messageId, args->body);
-                res->ok = true;
-            }
-            else if (args->op == ASYNC_DELETE)
-            {
-                api.Delete(std::string("/channels/") + args->channelId + "/messages/" +
-                           args->messageId);
-                res->ok = true;
-            }
         }
     }
     catch (const std::string& err)
@@ -2839,21 +2936,11 @@ static void HandleAsyncDone(AsyncJobResult* res)
 
     if (!res->ok)
     {
-        AsyncOpType failedOp = res->op;
         RefreshAfterWrite = false;
         std::string errMsg = res->error.empty() ? "Error" : res->error;
+        if (errMsg.find("501") != std::string::npos)
+            errMsg = "tlsp only supports GET, HEAD, POST";
         SetStatus(errMsg);
-        if (failedOp == ASYNC_EDIT || failedOp == ASYNC_DELETE)
-        {
-            try
-            {
-                TString wideErr = Utf8ToWide(errMsg);
-                ShowSystemDialog(wideErr.c_str(),
-                                 (failedOp == ASYNC_EDIT) ? TEXT("Edit Failed") : TEXT("Delete Failed"),
-                                 MB_OK | MB_ICONERROR);
-            }
-            catch (const std::string&) {}
-        }
         delete res;
         return;
     }
@@ -2985,6 +3072,7 @@ static void HandleAsyncDone(AsyncJobResult* res)
         UpdatingLists = true;
         Channels = res->channels;
         Messages.clear();
+        WrappedMessageLines.clear();
         LastSeenMessageId.erase();
         SelectedChannel = -1;
         SelectedMessageIdx = -1;
@@ -3050,10 +3138,9 @@ static void HandleAsyncDone(AsyncJobResult* res)
         return;
     }
 
-    if (res->op == ASYNC_SEND || res->op == ASYNC_EDIT || res->op == ASYNC_DELETE)
+    if (res->op == ASYNC_SEND)
     {
-        if (res->op == ASYNC_SEND)
-            SetWindowText(MessageEdit, TEXT(""));
+        SetWindowText(MessageEdit, TEXT(""));
         bool shouldRefresh = RefreshAfterWrite;
         RefreshAfterWrite = false;
         HistoryPageOffset = 0;
@@ -3118,6 +3205,7 @@ static void StartLoadChannels(int guildIndex)
     SelectedGuild = guildIndex;
     Channels.clear();
     Messages.clear();
+    WrappedMessageLines.clear();
     LastSeenMessageId.erase();
     SelectedChannel = -1;
     SelectedMessageIdx = -1;
@@ -3451,112 +3539,18 @@ static void StartSendChatMessage(bool asReply)
 
 static void StartEditMessage()
 {
-    try
-    {
-        std::string blockReason;
-        if (!CanSendInCurrentChannel(&blockReason))
-        {
-            SetStatus("Locked: " + blockReason);
-            ShowSystemDialog(TEXT("Cannot edit in a locked/read-only channel."),
-                             TEXT("Edit Message"), MB_OK | MB_ICONEXCLAMATION);
-            return;
-        }
-        if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
-        {
-            SetStatus("Select a message first.");
-            ShowSystemDialog(TEXT("Select a message in the list first."),
-                             TEXT("Edit Message"), MB_OK | MB_ICONINFORMATION);
-            return;
-        }
-        const Message& target = Messages[SelectedMessageIdx];
-        if (!CurrentUserId.empty() && !target.authorId.empty() &&
-            target.authorId != CurrentUserId)
-        {
-            SetStatus("Not your message.");
-            ShowSystemDialog(TEXT("You can only edit your own messages."),
-                             TEXT("Edit Message"), MB_OK | MB_ICONEXCLAMATION);
-            return;
-        }
-
-        std::string content = ReadControlUtf8(MessageEdit);
-        if (content.empty())
-        {
-            if (!target.content.empty())
-            {
-                TString wideOrig = Utf8ToWide(target.content);
-                SetWindowText(MessageEdit, wideOrig.c_str());
-                SetFocus(MessageEdit);
-                int len = (int)wideOrig.size();
-                SendMessage(MessageEdit, EM_SETSEL, (WPARAM)len, (LPARAM)len);
-                SetStatus("Loaded text - edit & press Edit");
-            }
-            else
-            {
-                SetStatus("Message has no text.");
-            }
-            return;
-        }
-
-        std::string body = "{\"content\":" + JsonValue::StringifyString(content) + "}";
-
-        RefreshAfterWrite = true;
-        WorkerArgs* args = new WorkerArgs();
-        args->op = ASYNC_EDIT;
-        args->proxy = CurrentProxy;
-        args->token = CurrentToken;
-        args->channelId = Channels[SelectedChannel].id;
-        args->messageId = target.id;
-        args->body = body;
-        LaunchAsync(args, "Editing...");
-    }
-    catch (const std::string& error)
-    {
-        SetStatus(error);
-        try { ShowSystemDialog(Utf8ToWide(error).c_str(), TEXT("Edit Error"), MB_OK | MB_ICONERROR); }
-        catch (const std::string&) {}
-    }
+    SetStatus("tlsp supports GET/HEAD/POST only (Edit 501)");
+    ShowSystemDialog(
+        TEXT("Editing messages requires HTTP PATCH, which the tlsp proxy does not support (501)."),
+        TEXT("Edit Unavailable"), MB_OK | MB_ICONINFORMATION);
 }
 
 static void StartDeleteMessage()
 {
-    try
-    {
-        if (SelectedChannel < 0 || (size_t)SelectedChannel >= Channels.size() ||
-            SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
-        {
-            SetStatus("Select a message first.");
-            ShowSystemDialog(TEXT("Select a message in the list first."),
-                             TEXT("Delete Message"), MB_OK | MB_ICONINFORMATION);
-            return;
-        }
-        const Message& target = Messages[SelectedMessageIdx];
-        if (!CurrentUserId.empty() && !target.authorId.empty() &&
-            target.authorId != CurrentUserId)
-        {
-            SetStatus("Not your message.");
-            ShowSystemDialog(TEXT("You can only delete your own messages."),
-                             TEXT("Delete Message"), MB_OK | MB_ICONEXCLAMATION);
-            return;
-        }
-        if (ShowSystemDialog(TEXT("Delete selected message?"),
-                             TEXT("Discofi"), MB_YESNO | MB_ICONQUESTION) != IDYES)
-            return;
-
-        RefreshAfterWrite = true;
-        WorkerArgs* args = new WorkerArgs();
-        args->op = ASYNC_DELETE;
-        args->proxy = CurrentProxy;
-        args->token = CurrentToken;
-        args->channelId = Channels[SelectedChannel].id;
-        args->messageId = target.id;
-        LaunchAsync(args, "Deleting...");
-    }
-    catch (const std::string& error)
-    {
-        SetStatus(error);
-        try { ShowSystemDialog(Utf8ToWide(error).c_str(), TEXT("Delete Error"), MB_OK | MB_ICONERROR); }
-        catch (const std::string&) {}
-    }
+    SetStatus("tlsp supports GET/HEAD/POST only (Del 501)");
+    ShowSystemDialog(
+        TEXT("Deleting messages requires HTTP DELETE, which the tlsp proxy does not support (501)."),
+        TEXT("Delete Unavailable"), MB_OK | MB_ICONINFORMATION);
 }
 
 static void Logout()
@@ -3573,6 +3567,7 @@ static void Logout()
         LastSeenMessageId.erase();
         HistoryPageOffset = 0;
         Messages.clear();
+        WrappedMessageLines.clear();
         Channels.clear();
         Guilds.clear();
         SelectedChannel = -1;
@@ -3714,7 +3709,7 @@ static void CreateControls(HWND window)
     OlderButton = AddControl(TEXT("BUTTON"), TEXT("Older"),
                            BS_PUSHBUTTON | WS_TABSTOP, ID_OLDER, window);
     MessageList = AddControl(TEXT("LISTBOX"), TEXT(""),
-                           LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
+                           LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWVARIABLE |
                            WS_VSCROLL | WS_BORDER | WS_TABSTOP, ID_MESSAGES, window);
     MessageEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER |
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
@@ -3799,7 +3794,22 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         HandleAsyncDone((AsyncJobResult*)lParam);
         return 0;
 
+    case WM_MEASUREITEM:
+        if (wParam == ID_MESSAGES && lParam != 0)
+        {
+            MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
+            mis->itemHeight = (UINT)ComputeWrappedMessageHeight(
+                MessageList, (int)mis->itemID);
+            return TRUE;
+        }
+        break;
+
     case WM_DRAWITEM:
+        if (wParam == ID_MESSAGES && lParam != 0)
+        {
+            DrawWrappedMessageItem((const DRAWITEMSTRUCT*)lParam);
+            return TRUE;
+        }
         if (wParam == ID_IMPORT_TOKEN || wParam == ID_LOGIN ||
             wParam == ID_SEND || wParam == ID_REPLY ||
             wParam == ID_EDIT || wParam == ID_DELETE)
@@ -3861,7 +3871,11 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         break;
 
     case WM_SIZE:
-        if (ProxyEdit != 0) Layout(window);
+        if (ProxyEdit != 0)
+        {
+            Layout(window);
+            RefreshWrappedMessageHeights();
+        }
         return 0;
 
     case WM_HOTKEY:
