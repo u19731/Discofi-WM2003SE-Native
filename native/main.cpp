@@ -62,6 +62,12 @@ type_info::~type_info() {}
 #ifndef WM_SYSCOLORCHANGE
 #define WM_SYSCOLORCHANGE 0x0015
 #endif
+#ifndef COLOR_HOTLIGHT
+#define COLOR_HOTLIGHT 26
+#endif
+#ifndef LBS_OWNERDRAWVARIABLE
+#define LBS_OWNERDRAWVARIABLE 0x0020L
+#endif
 
 #define WM_ASYNC_DONE (WM_APP + 1)
 
@@ -769,7 +775,6 @@ static void UpdateSendControlsForSelectedChannel()
 static std::string ResolveMentionTag(const std::string& rawTag,
                                      const Message& msg)
 {
-    // <@12345> or <@!12345>
     if (rawTag.size() >= 4 && rawTag[0] == '<' && rawTag[1] == '@' &&
         rawTag[rawTag.size() - 1] == '>')
     {
@@ -785,7 +790,6 @@ static std::string ResolveMentionTag(const std::string& rawTag,
         return "@" + uid;
     }
 
-    // <#12345>
     if (rawTag.size() >= 4 && rawTag[0] == '<' && rawTag[1] == '#' &&
         rawTag[rawTag.size() - 1] == '>')
     {
@@ -1324,7 +1328,7 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg,
                 }
                 if (wParam == VK_RETURN || wParam == VK_SPACE)
                 {
-                    SendMessage(hwnd, CB_SHOWDROPDOWN, TRUE, 0);
+                    SendMessage(hwnd, CB_SHOWDROPPOWN, TRUE, 0);
                     return 0;
                 }
             }
@@ -1933,7 +1937,6 @@ static void InsertTextAtMessageCaret(const std::string& textToInsert)
 
 static void ShowMentionPickerDialog()
 {
-    // Collect recent unique authors from current messages first
     std::vector<MentionEntry> candidates;
     size_t i = 0;
     for (i = 0; i < Messages.size() && candidates.size() < 6; ++i)
