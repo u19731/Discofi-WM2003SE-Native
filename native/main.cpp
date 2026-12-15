@@ -377,6 +377,9 @@ static void UpdateSendControlsForSelectedChannel();
 static void PersistCurrentSettings();
 static void OnChannelSelectionChanged();
 
+// Checks for known Windows Mobile 5.0+ kernel versions (CE 5.1 = WM5.0, CE 5.2 = WM6.x).
+// Any older OS (such as WM2003SE on CE 4.21) or unknown version returns false so we safely
+// keep the WM2003SE message formatting.
 static bool IsWindowsMobile5OrLater()
 {
     OSVERSIONINFO osvi;
@@ -384,7 +387,14 @@ static bool IsWindowsMobile5OrLater()
     osvi.dwOSVersionInfoSize = sizeof(osvi);
     if (!GetVersionEx(&osvi))
         return false;
-    return osvi.dwMajorVersion >= 5;
+
+    if (osvi.dwMajorVersion == 5 &&
+        (osvi.dwMinorVersion == 1 || osvi.dwMinorVersion == 2))
+    {
+        return true;
+    }
+
+    return false;
 }
 
 static COLORREF GetBgColor()
@@ -835,7 +845,7 @@ static int ComputeWrappedMessageHeight(HWND listHwnd, int itemIndex)
 
     int h = (rcCalc.bottom - rcCalc.top) + 4;
     if (h < baseHeight) h = baseHeight;
-    if (h > 140) h = 140;
+    if (h > 220) h = 220;
     return h;
 }
 
@@ -845,7 +855,9 @@ static void RefreshWrappedMessageHeights()
     int count = (int)SendMessage(MessageList, LB_GETCOUNT, 0, 0);
     for (int i = 0; i < count; ++i)
     {
-        int h = ComputeWrappedMessageHeight(MessageList, i);
+        int dataIdx = (int)SendMessage(MessageList, LB_GETITEMDATA, (WPARAM)i, 0);
+        int targetIdx = (dataIdx >= 0) ? dataIdx : i;
+        int h = ComputeWrappedMessageHeight(MessageList, targetIdx);
         SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)i, (LPARAM)h);
     }
     InvalidateRect(MessageList, 0, TRUE);
@@ -855,6 +867,8 @@ static void DrawWrappedMessageItem(const DRAWITEMSTRUCT* dis)
 {
     if (dis == 0 || dis->itemID == (UINT)-1) return;
     int idx = (int)dis->itemData;
+    if (idx < 0 || (size_t)idx >= WrappedMessageLines.size())
+        idx = (int)dis->itemID;
     if (idx < 0 || (size_t)idx >= WrappedMessageLines.size()) return;
 
     bool selected = ((dis->itemState & ODS_SELECTED) != 0);
@@ -2599,7 +2613,7 @@ static void PopulateMessageList(bool selectNewest,
         if (itemPos >= 0)
         {
             SendMessage(MessageList, LB_SETITEMDATA, (WPARAM)itemPos, (LPARAM)idx);
-            int h = ComputeWrappedMessageHeight(MessageList, itemPos);
+            int h = ComputeWrappedMessageHeight(MessageList, (int)idx);
             SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)itemPos, (LPARAM)h);
         }
     }
@@ -3345,7 +3359,8 @@ static void PersistCurrentSettings()
     s.autoSendTyping = AutoSendTyping;
     s.sendReplyPing = SendReplyPing;
     s.useMarkdown = UseMarkdown;
-    s.messageLoadCount = MessageLoadCount;
+    s.messageLoadCount = (MessageLoadCount == 20) ? 20 : 12;
+    s.checkUpdateBeforeLogin = CheckUpdateBeforeLogin;
     Storage::SaveSettings(s);
 }
 
@@ -3830,8 +3845,8 @@ static void CreateControls(HWND window)
     AutoSendTyping = saved.autoSendTyping;
     SendReplyPing = saved.sendReplyPing;
     UseMarkdown = saved.useMarkdown;
-    MessageLoadCount = saved.messageLoadCount;
-    CheckUpdateBeforeLogin = false;
+    MessageLoadCount = (saved.messageLoadCount == 20) ? 20 : 12;
+    CheckUpdateBeforeLogin = saved.checkUpdateBeforeLogin;
     RecreateUiResources();
 
     ProxyLabel = AddControl(TEXT("STATIC"), TEXT("Proxy (127.0.0.1:80)"),
@@ -3944,8 +3959,11 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (wParam == ID_MESSAGES && lParam != 0)
         {
             MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
+            int idx = (int)mis->itemData;
+            if (idx < 0 || (size_t)idx >= WrappedMessageLines.size())
+                idx = (int)mis->itemID;
             mis->itemHeight = (UINT)ComputeWrappedMessageHeight(
-                MessageList, (int)mis->itemID);
+                MessageList, idx);
             return TRUE;
         }
         break;
