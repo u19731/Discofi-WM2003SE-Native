@@ -200,6 +200,17 @@ struct WorkerArgs
     std::string exeAssetName;
 };
 
+struct DetectedOsInfo
+{
+    DWORD major;
+    DWORD minor;
+    DWORD build;
+    bool getVersionExOk;
+    bool isWm5OrLater;
+    std::string friendlyName;
+    std::string platformType;
+};
+
 enum ControlId
 {
     ID_PROXY_LABEL = 100,
@@ -377,27 +388,106 @@ static void UpdateSendControlsForSelectedChannel();
 static void PersistCurrentSettings();
 static void OnChannelSelectionChanged();
 
-// Checks for known Windows Mobile 5.0+ kernel versions (CE 5.1 = WM5.0, CE 5.2 = WM6.x,
-// or dwMajorVersion >= 6 if reported). Any older OS (such as WM2003SE on CE 4.21) or
-// unrecognized/error return falls back to false (WM2003SE formatting).
-static bool IsWindowsMobile5OrLater()
+static TString Utf8ToWide(const std::string& input);
+static std::string WideToUtf8(const TString& input);
+
+// Explicitly detects Windows CE / Windows Mobile kernel version and platform type.
+// Returns isWm5OrLater = true ONLY when confirmed to be CE 5.1+ (WM5.0 / WM6.x / newer).
+// Any older or unconfirmed version safely defaults to pre-WM5.0+ mode.
+static DetectedOsInfo DetectDeviceOsInfo()
 {
+    DetectedOsInfo info;
+    info.major = 0;
+    info.minor = 0;
+    info.build = 0;
+    info.getVersionExOk = false;
+    info.isWm5OrLater = false;
+    info.friendlyName = "Pre-WM5.0 (WM2003 / WM2003SE / CE <= 4.21)";
+    info.platformType = "Unknown";
+
+#if defined(_WIN32_WCE)
+    TCHAR platBuf[64];
+    ZeroMemory(platBuf, sizeof(platBuf));
+    if (SystemParametersInfo(SPI_GETPLATFORMTYPE, sizeof(platBuf) / sizeof(TCHAR),
+                             platBuf, 0))
+    {
+        try
+        {
+            std::string pStr = WideToUtf8(TString(platBuf));
+            if (!pStr.empty())
+                info.platformType = pStr;
+        }
+        catch (const std::string&) {}
+    }
+#endif
+
     OSVERSIONINFO osvi;
     ZeroMemory(&osvi, sizeof(osvi));
     osvi.dwOSVersionInfoSize = sizeof(osvi);
-    if (!GetVersionEx(&osvi))
-        return false;
-
-    if (osvi.dwMajorVersion == 5 &&
-        (osvi.dwMinorVersion == 1 || osvi.dwMinorVersion == 2))
+    if (GetVersionEx(&osvi))
     {
-        return true;
+        info.getVersionExOk = true;
+        info.major = osvi.dwMajorVersion;
+        info.minor = osvi.dwMinorVersion;
+        info.build = LOWORD(osvi.dwBuildNumber);
+
+        if (info.major == 4 && info.minor == 21)
+        {
+            info.friendlyName = "Windows Mobile 2003 / 2003SE (CE 4.21)";
+            info.isWm5OrLater = false;
+        }
+        else if (info.major == 4)
+        {
+            info.friendlyName = "Windows CE 4.x (Pre-WM5.0)";
+            info.isWm5OrLater = false;
+        }
+        else if (info.major < 4 || (info.major == 5 && info.minor == 0))
+        {
+            info.friendlyName = "Legacy Windows CE / Pre-WM5.0";
+            info.isWm5OrLater = false;
+        }
+        else if (info.major == 5 && info.minor == 1)
+        {
+            info.friendlyName = "Windows Mobile 5.0 (CE 5.1)";
+            info.isWm5OrLater = true;
+        }
+        else if (info.major == 5 && info.minor == 2)
+        {
+            info.friendlyName = "Windows Mobile 6 / 6.1 / 6.5 (CE 5.2)";
+            info.isWm5OrLater = true;
+        }
+        else if (info.major == 5 && info.minor > 2)
+        {
+            info.friendlyName = "Windows CE 5.x+ (WM5.0+)";
+            info.isWm5OrLater = true;
+        }
+        else if (info.major >= 6 && info.major <= 10)
+        {
+            info.friendlyName = "Windows CE / Mobile 6+ (WM5.0+)";
+            info.isWm5OrLater = true;
+        }
+        else
+        {
+            info.friendlyName = "Unconfirmed OS Version (Pre-WM5.0 fallback)";
+            info.isWm5OrLater = false;
+        }
+    }
+    else
+    {
+        DWORD rawVer = GetVersion();
+        info.major = LOBYTE(LOWORD(rawVer));
+        info.minor = HIBYTE(LOWORD(rawVer));
+        info.build = HIWORD(rawVer);
+        info.friendlyName = "GetVersionEx Failed - Pre-WM5.0 Safe Mode";
+        info.isWm5OrLater = false;
     }
 
-    if (osvi.dwMajorVersion >= 6 && osvi.dwMajorVersion <= 10)
-        return true;
+    return info;
+}
 
-    return false;
+static bool IsWm5OrLater()
+{
+    return DetectDeviceOsInfo().isWm5OrLater;
 }
 
 static COLORREF GetBgColor()
@@ -850,7 +940,7 @@ static int ComputeWrappedMessageHeight(HWND listHwnd, int itemIndex)
     const TString& line = WrappedMessageLines[itemIndex];
     int totalH = 0;
     size_t nlPos = line.find(TEXT('\n'));
-    if (nlPos != TString::npos && IsWindowsMobile5OrLater())
+    if (nlPos != TString::npos && IsWm5OrLater())
     {
         totalH += MeasureSegmentHeight(hdc, headerFont, line.c_str(),
                                        (int)nlPos, availW);
@@ -922,7 +1012,7 @@ static void DrawWrappedMessageItem(const DRAWITEMSTRUCT* dis)
 
     const TString& line = WrappedMessageLines[idx];
     size_t nlPos = line.find(TEXT('\n'));
-    if (nlPos != TString::npos && IsWindowsMobile5OrLater())
+    if (nlPos != TString::npos && IsWm5OrLater())
     {
         int availW = rcText.right - rcText.left;
         if (availW < 20) availW = 20;
@@ -1282,8 +1372,7 @@ static std::string ResolveMentionTag(const std::string& rawTag,
     return rawTag;
 }
 
-// Basic (non-WM5.0+) body formatting matching your old main.cpp
-static std::string FormatDisplayBodyBasic(const Message& msg)
+static std::string FormatDisplayBody(const Message& msg)
 {
     std::string out;
     const std::string& src = msg.content;
@@ -1410,8 +1499,8 @@ static std::string FormatDisplayBodyBasic(const Message& msg)
     return out;
 }
 
-// Basic (non-WM5.0+) message line matching your old main.cpp
-static std::string BuildMessageListLineBasic(const Message& msg)
+// Pre-WM5.0+ message line format: Author (time) [->Reply]: body
+static std::string BuildMessageListLine(const Message& msg)
 {
     std::string line = msg.author;
     std::string timeStr = FormatSnowflakeTime(msg.id);
@@ -1423,11 +1512,11 @@ static std::string BuildMessageListLineBasic(const Message& msg)
             ? " [Reply]"
             : (" [->" + msg.replyAuthor + "]");
     }
-    line += ": " + FormatDisplayBodyBasic(msg);
+    line += ": " + FormatDisplayBody(msg);
     return line;
 }
 
-// Stylized WM5.0+ message line: username above message text, no [] around username, no @ before time
+// WM5.0+ stylized message line: no [] around username, no @ before time
 static std::string BuildStylizedMessageListLine(const Message& msg)
 {
     std::string header = msg.author;
@@ -1438,16 +1527,16 @@ static std::string BuildStylizedMessageListLine(const Message& msg)
     {
         header += msg.replyAuthor.empty()
             ? " | Reply"
-            : (" | Reply to @" + msg.replyAuthor);
+            : (" | Reply to " + msg.replyAuthor);
     }
-    return header + "\n  " + FormatDisplayBodyBasic(msg);
+    return header + "\n  " + FormatDisplayBody(msg);
 }
 
-static std::string FormatMessageListEntry(const Message& msg)
+static std::string FormatMessageListEntry(const Message& msg, bool wm5Plus)
 {
-    if (IsWindowsMobile5OrLater())
+    if (wm5Plus)
         return BuildStylizedMessageListLine(msg);
-    return BuildMessageListLineBasic(msg);
+    return BuildMessageListLine(msg);
 }
 
 static std::string ExtractFirstUrlFromText(const std::string& text)
@@ -1907,9 +1996,7 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
             return 0;
         }
         if (wParam == VK_RETURN)
-        {
             return 0;
-        }
     }
     if (msg == WM_CHAR && wParam == VK_RETURN)
         return 0;
@@ -2142,11 +2229,25 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
         return true;
     }
 
-    if (key == VK_BACK && IsEditControl(focused))
-        return false;
-
-    if (key == VK_RETURN && IsEditControl(focused))
+    if (key == VK_BACK)
+    {
+        if (IsEditControl(focused))
+            return false;
         return true;
+    }
+
+    if (key == VK_RETURN)
+    {
+        if (IsEditControl(focused))
+            return true;
+        if (IsButtonControl(focused))
+        {
+            int ctrlId = GetDlgCtrlID(focused);
+            if (!RunCommandId(ctrlId))
+                SendMessage(focused, BM_CLICK, 0, 0);
+            return true;
+        }
+    }
 
     if (key == VK_SPACE)
     {
@@ -2659,21 +2760,37 @@ static void PopulateMessageList(bool selectNewest,
         SelectedMessageIdx = (int)Messages.size() - 1;
     }
 
+    bool wm5Plus = IsWm5OrLater();
+
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
     {
-        std::string line = FormatMessageListEntry(Messages[idx]);
+        std::string line = FormatMessageListEntry(Messages[idx], wm5Plus);
         TString wideLine;
         try { wideLine = Utf8ToWide(line); }
         catch (const std::string&) { wideLine = TEXT("(message)"); }
         WrappedMessageLines.push_back(wideLine);
 
-        int itemPos = (int)SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)idx);
-        if (itemPos >= 0)
+        if (wm5Plus)
         {
-            SendMessage(MessageList, LB_SETITEMDATA, (WPARAM)itemPos, (LPARAM)idx);
-            int h = ComputeWrappedMessageHeight(MessageList, (int)idx);
-            SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)itemPos, (LPARAM)h);
+            int itemPos = (int)SendMessage(MessageList, LB_ADDSTRING, 0, (LPARAM)idx);
+            if (itemPos >= 0)
+            {
+                SendMessage(MessageList, LB_SETITEMDATA, (WPARAM)itemPos, (LPARAM)idx);
+                int h = ComputeWrappedMessageHeight(MessageList, (int)idx);
+                SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)itemPos, (LPARAM)h);
+            }
+        }
+        else
+        {
+            int itemPos = (int)SendMessage(MessageList, LB_ADDSTRING, 0,
+                                           (LPARAM)wideLine.c_str());
+            if (itemPos >= 0)
+            {
+                SendMessage(MessageList, LB_SETITEMDATA, (WPARAM)itemPos, (LPARAM)idx);
+                int h = ComputeWrappedMessageHeight(MessageList, (int)idx);
+                SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)itemPos, (LPARAM)h);
+            }
         }
     }
 
@@ -3498,9 +3615,20 @@ static void ShowPreferences()
 
 static void ShowAbout()
 {
+    DetectedOsInfo os = DetectDeviceOsInfo();
+    char verBuf[160];
+    sprintf(verBuf,
+            "\r\nDetected OS: %s\r\nVersion: %lu.%lu (Build %lu)\r\nPlatform: %s\r\nMode: %s",
+            os.friendlyName.c_str(),
+            (unsigned long)os.major,
+            (unsigned long)os.minor,
+            (unsigned long)os.build,
+            os.platformType.c_str(),
+            os.isWm5OrLater ? "WM5.0+ Stylized" : "Pre-WM5.0 Standard");
+
     std::string aboutUtf8 = std::string("Discofi Native ") + DISCOFI_APP_VERSION_A +
                            "\r\nBuilt: " __DATE__ +
-                           "\r\nWM2003SE Smartphone\r\nProxy HTTP mode";
+                           "\r\nProxy HTTP mode" + verBuf;
     try
     {
         TString wideAbout = Utf8ToWide(aboutUtf8);
@@ -3509,7 +3637,7 @@ static void ShowAbout()
     }
     catch (const std::string&)
     {
-        ShowSystemDialog(TEXT("Discofi Native\r\nWM2003SE Smartphone"),
+        ShowSystemDialog(TEXT("Discofi Native"),
                          TEXT("About Discofi"),
                          MB_OK | MB_ICONINFORMATION);
     }
@@ -4116,6 +4244,8 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         break;
 
     case WM_COMMAND:
+        if (LOWORD(wParam) == IDCANCEL)
+            return 0;
         if (RunCommandId((int)LOWORD(wParam)))
             return 0;
         if (!UpdatingLists &&
