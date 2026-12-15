@@ -271,6 +271,8 @@ static HWND LogoutButton;
 
 static HBRUSH WindowBrush = 0;
 static HBRUSH FaceBrush = 0;
+static HFONT UiFont = 0;
+static HFONT UiBoldFont = 0;
 
 static WNDPROC OrigProxyEditProc = 0;
 static WNDPROC OrigTokenEditProc = 0;
@@ -359,7 +361,7 @@ static COLORREF GetBgColor()
 
 static COLORREF GetSurfaceColor()
 {
-    if (ThemeMode == THEME_BLACK) return RGB(10, 10, 12);
+    if (ThemeMode == THEME_BLACK) return RGB(12, 12, 14);
     if (ThemeMode == THEME_DARK) return RGB(43, 45, 49);
     return GetSysColor(COLOR_BTNFACE);
 }
@@ -367,9 +369,9 @@ static COLORREF GetSurfaceColor()
 static COLORREF GetEmbedBgColor(bool selected)
 {
     if (selected) return GetSysColor(COLOR_HIGHLIGHT);
-    if (ThemeMode == THEME_BLACK) return RGB(20, 20, 24);
-    if (ThemeMode == THEME_DARK) return RGB(54, 57, 63);
-    return RGB(235, 237, 240);
+    if (ThemeMode == THEME_BLACK) return RGB(20, 21, 25);
+    if (ThemeMode == THEME_DARK) return RGB(52, 55, 61);
+    return RGB(236, 238, 242);
 }
 
 static COLORREF GetFgColor()
@@ -379,12 +381,75 @@ static COLORREF GetFgColor()
     return GetSysColor(COLOR_WINDOWTEXT);
 }
 
-static void RecreateSystemBrushes()
+static COLORREF GetMutedColor(bool selected)
+{
+    if (selected) return GetSysColor(COLOR_HIGHLIGHTTEXT);
+    if (ThemeMode == THEME_BLACK) return RGB(165, 170, 178);
+    if (ThemeMode == THEME_DARK) return RGB(163, 168, 177);
+    return GetSysColor(COLOR_GRAYTEXT);
+}
+
+static COLORREF GetAccentColor(bool selected)
+{
+    if (selected) return GetSysColor(COLOR_HIGHLIGHTTEXT);
+    if (ThemeMode == THEME_BLACK) return RGB(130, 177, 255);
+    if (ThemeMode == THEME_DARK) return RGB(114, 159, 255);
+    return RGB(0, 88, 180);
+}
+
+static void RecreateUiResources()
 {
     if (WindowBrush != 0) { DeleteObject(WindowBrush); WindowBrush = 0; }
     if (FaceBrush != 0) { DeleteObject(FaceBrush); FaceBrush = 0; }
     WindowBrush = CreateSolidBrush(GetBgColor());
     FaceBrush = CreateSolidBrush(GetSurfaceColor());
+
+    if (UiFont == 0 || UiBoldFont == 0)
+    {
+        HFONT baseFont = (HFONT)GetStockObject(SYSTEM_FONT);
+        LOGFONT lf;
+        ZeroMemory(&lf, sizeof(lf));
+        GetObject(baseFont, sizeof(lf), &lf);
+        if (UiFont == 0)
+        {
+            lf.lfWeight = FW_NORMAL;
+            UiFont = CreateFontIndirect(&lf);
+        }
+        if (UiBoldFont == 0)
+        {
+            lf.lfWeight = FW_BOLD;
+            UiBoldFont = CreateFontIndirect(&lf);
+        }
+    }
+}
+
+static void DestroyUiResources()
+{
+    if (WindowBrush != 0) { DeleteObject(WindowBrush); WindowBrush = 0; }
+    if (FaceBrush != 0) { DeleteObject(FaceBrush); FaceBrush = 0; }
+    if (UiFont != 0) { DeleteObject(UiFont); UiFont = 0; }
+    if (UiBoldFont != 0) { DeleteObject(UiBoldFont); UiBoldFont = 0; }
+}
+
+static void ApplyFontsToControls()
+{
+    HWND allControls[] = {
+        ProxyLabel, ProxyEdit, TokenLabel, TokenEdit, ImportTokenButton,
+        LoginButton, StatusText, GuildList, ChannelList, MessageList,
+        MessageEdit, OlderButton, NewerButton, RefreshButton, TypingButton,
+        SendButton, ReplyButton, PingButton, EditButton, DeleteButton, LogoutButton
+    };
+    int count = sizeof(allControls) / sizeof(allControls[0]);
+    for (int i = 0; i < count; ++i)
+    {
+        if (allControls[i] != 0)
+        {
+            HFONT f = (allControls[i] == ProxyLabel || allControls[i] == TokenLabel ||
+                       allControls[i] == StatusText) ? UiBoldFont : UiFont;
+            if (f != 0)
+                SendMessage(allControls[i], WM_SETFONT, (WPARAM)f, FALSE);
+        }
+    }
 }
 
 static void EnsureTaskbarVisible(HWND window)
@@ -606,12 +671,12 @@ static void UpdateButtonCursorHighlight(HWND focused)
     if (ImportTokenButton != 0)
     {
         SetWindowText(ImportTokenButton,
-                      focused == ImportTokenButton ? TEXT("[File]") : TEXT("File"));
+                      focused == ImportTokenButton ? TEXT("> token.txt") : TEXT("token.txt"));
     }
     if (LoginButton != 0)
     {
         SetWindowText(LoginButton,
-                      focused == LoginButton ? TEXT("[Login]") : TEXT("Login"));
+                      focused == LoginButton ? TEXT("> Sign In") : TEXT("Sign In"));
     }
 }
 
@@ -925,30 +990,32 @@ static std::string BuildEmbedsSummary(const Message& msg)
     return out;
 }
 
-static std::vector<FormattedRun> ParseMessageRuns(const Message& msg)
+static std::string BuildMessageHeaderLine(const Message& msg)
 {
-    std::vector<FormattedRun> runs;
-
-    std::string prefix;
+    std::string header = msg.author;
     std::string timeStr = FormatSnowflakeTime(msg.id);
-    if (!timeStr.empty()) prefix += "[" + timeStr + "] ";
+    if (!timeStr.empty())
+        header += "  " + timeStr;
     if (!msg.replyToId.empty())
     {
-        prefix += msg.replyAuthor.empty()
-            ? "[Rep] "
-            : ("[Rep:" + msg.replyAuthor + "] ");
+        header += msg.replyAuthor.empty()
+            ? "  [Reply]"
+            : ("  [Reply -> " + msg.replyAuthor + "]");
     }
     if (!msg.attachments.empty())
     {
         char attBuf[24];
-        sprintf(attBuf, "[Att:%u] ", (unsigned int)msg.attachments.size());
-        prefix += attBuf;
+        sprintf(attBuf, "  [Att:%u]", (unsigned int)msg.attachments.size());
+        header += attBuf;
     }
-    if (!prefix.empty())
-        AppendRun(runs, prefix, false, false, false, false, true);
+    if (msg.edited)
+        header += " (edited)";
+    return header;
+}
 
-    AppendRun(runs, msg.author + ": ", true, false, false, false, false);
-
+static std::string BuildMessageBodyText(const Message& msg)
+{
+    std::vector<FormattedRun> runs;
     const std::string& src = msg.content;
     bool bold = false;
     bool italic = false;
@@ -1067,44 +1134,55 @@ static std::vector<FormattedRun> ParseMessageRuns(const Message& msg)
         ++i;
     }
 
-    if (msg.edited)
-        AppendRun(runs, " (edited)", false, true, false, false, true);
+    std::string body;
+    for (i = 0; i < runs.size(); ++i)
+        body += runs[i].text;
 
     std::string embText = BuildEmbedsSummary(msg);
     if (!embText.empty())
-        AppendRun(runs, embText, false, false, false, false, true);
+        body += embText;
 
     std::string rxText = BuildReactionsSummary(msg);
     if (!rxText.empty())
-        AppendRun(runs, rxText, true, false, false, true, false);
+        body += rxText;
 
-    return runs;
+    return body;
 }
 
 static int MeasureFormattedHeight(HDC hdc, const Message& msg, int maxWidth)
 {
     if (maxWidth < 24) maxWidth = 24;
-    std::vector<FormattedRun> runs = ParseMessageRuns(msg);
-    std::string flat;
-    size_t i = 0;
-    for (i = 0; i < runs.size(); ++i)
-        flat += runs[i].text;
-    if (flat.empty()) flat = " ";
+    int innerW = maxWidth - 8;
+    if (innerW < 16) innerW = 16;
 
-    TString wide = Utf8ToWide(flat);
-    RECT rc;
-    rc.left = 0;
-    rc.top = 0;
-    rc.right = maxWidth - 6;
-    rc.bottom = 0;
-    DrawText(hdc, wide.c_str(), (int)wide.size(), &rc,
-             DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-    int h = (rc.bottom - rc.top) + 4;
-    if (!msg.embeds.empty()) h += 4;
-    if (!msg.reactions.empty()) h += 3;
-    if (h < 15) h = 15;
-    if (h > 128) h = 128;
-    return h;
+    HFONT prevFont = (HFONT)SelectObject(hdc, UiBoldFont ? UiBoldFont : GetStockObject(SYSTEM_FONT));
+    std::string header = BuildMessageHeaderLine(msg);
+    TString wideHeader = Utf8ToWide(header);
+    RECT hdrRc = {0, 0, innerW, 0};
+    DrawText(hdc, wideHeader.c_str(), (int)wideHeader.size(), &hdrRc,
+             DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
+    int hdrH = hdrRc.bottom - hdrRc.top;
+    if (hdrH < 12) hdrH = 12;
+
+    SelectObject(hdc, UiFont ? UiFont : GetStockObject(SYSTEM_FONT));
+    std::string body = BuildMessageBodyText(msg);
+    int bodyH = 0;
+    if (!body.empty())
+    {
+        TString wideBody = Utf8ToWide(body);
+        RECT bodyRc = {0, 0, innerW, 0};
+        DrawText(hdc, wideBody.c_str(), (int)wideBody.size(), &bodyRc,
+                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+        bodyH = bodyRc.bottom - bodyRc.top + 1;
+    }
+
+    SelectObject(hdc, prevFont);
+
+    int total = 3 + hdrH + bodyH + 4;
+    if (!msg.embeds.empty()) total += 3;
+    if (total < 24) total = 24;
+    if (total > 136) total = 136;
+    return total;
 }
 
 static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
@@ -1115,63 +1193,66 @@ static void DrawFormattedMessageItem(const DRAWITEMSTRUCT* dis)
     const Message& msg = Messages[dis->itemID];
     bool selected = (dis->itemState & ODS_SELECTED) != 0;
 
-    COLORREF bg = selected
-        ? GetSysColor(COLOR_HIGHLIGHT)
-        : GetBgColor();
+    COLORREF bg = selected ? GetSysColor(COLOR_HIGHLIGHT) : GetBgColor();
     HBRUSH hbr = CreateSolidBrush(bg);
     FillRect(dis->hDC, &dis->rcItem, hbr);
     DeleteObject(hbr);
 
-    if (!msg.embeds.empty())
+    SetBkMode(dis->hDC, TRANSPARENT);
+
+    int left = dis->rcItem.left + 4;
+    int right = dis->rcItem.right - 4;
+    int top = dis->rcItem.top + 2;
+
+    std::string header = BuildMessageHeaderLine(msg);
+    HFONT prevFont = (HFONT)SelectObject(
+        dis->hDC, UiBoldFont ? UiBoldFont : GetStockObject(SYSTEM_FONT));
+    SetTextColor(dis->hDC, GetAccentColor(selected));
+
+    RECT hdrRect = {left, top, right, dis->rcItem.bottom - 2};
+    try
     {
-        RECT embRect = dis->rcItem;
-        embRect.left += 4;
-        embRect.right -= 4;
-        embRect.bottom -= 2;
-        if (embRect.bottom - embRect.top > 14)
+        TString wideHdr = Utf8ToWide(header);
+        DrawText(dis->hDC, wideHdr.c_str(), (int)wideHdr.size(), &hdrRect,
+                 DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    catch (const std::string&) {}
+
+    int bodyTop = top + 13;
+    std::string body = BuildMessageBodyText(msg);
+    if (!body.empty() && bodyTop < dis->rcItem.bottom - 2)
+    {
+        if (!msg.embeds.empty() && dis->rcItem.bottom - bodyTop > 10)
         {
-            embRect.top += 12;
+            RECT embRect = {left, bodyTop, right, dis->rcItem.bottom - 3};
             HBRUSH embBrush = CreateSolidBrush(GetEmbedBgColor(selected));
             FillRect(dis->hDC, &embRect, embBrush);
             DeleteObject(embBrush);
         }
+
+        SelectObject(dis->hDC, UiFont ? UiFont : GetStockObject(SYSTEM_FONT));
+        SetTextColor(dis->hDC, selected ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetFgColor());
+        RECT bodyRect = {left + 1, bodyTop, right - 1, dis->rcItem.bottom - 2};
+        try
+        {
+            TString wideBody = Utf8ToWide(body);
+            DrawText(dis->hDC, wideBody.c_str(), (int)wideBody.size(), &bodyRect,
+                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        }
+        catch (const std::string&) {}
     }
 
-    HFONT baseFont = (HFONT)GetStockObject(SYSTEM_FONT);
-    LOGFONT lf;
-    ZeroMemory(&lf, sizeof(lf));
-    GetObject(baseFont, sizeof(lf), &lf);
-    lf.lfWeight = FW_BOLD;
-    HFONT boldFont = CreateFontIndirect(&lf);
-
-    std::vector<FormattedRun> runs = ParseMessageRuns(msg);
-    std::string flat;
-    size_t i = 0;
-    for (i = 0; i < runs.size(); ++i)
-        flat += runs[i].text;
-
-    SetBkMode(dis->hDC, TRANSPARENT);
-    SetTextColor(dis->hDC, selected
-        ? GetSysColor(COLOR_HIGHLIGHTTEXT)
-        : GetFgColor());
-
-    HFONT prevFont = (HFONT)SelectObject(dis->hDC, boldFont);
-    RECT textRect = dis->rcItem;
-    textRect.left += 3;
-    textRect.right -= 3;
-    textRect.top += 2;
-    textRect.bottom -= 2;
-
-    try
+    if (!selected)
     {
-        TString wide = Utf8ToWide(flat);
-        DrawText(dis->hDC, wide.c_str(), (int)wide.size(), &textRect,
-                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        HPEN pen = CreatePen(PS_SOLID, 1, GetEmbedBgColor(false));
+        HPEN prevPen = (HPEN)SelectObject(dis->hDC, pen);
+        MoveToEx(dis->hDC, dis->rcItem.left + 3, dis->rcItem.bottom - 1, 0);
+        LineTo(dis->hDC, dis->rcItem.right - 3, dis->rcItem.bottom - 1);
+        SelectObject(dis->hDC, prevPen);
+        DeleteObject(pen);
     }
-    catch (const std::string&) {}
 
     SelectObject(dis->hDC, prevFont);
-    DeleteObject(boldFont);
 }
 
 static void OnLeftSoftkey()
@@ -1199,8 +1280,8 @@ static void OnRightSoftkey()
         if (hasAttachments)
             AppendMenu(menu, MF_STRING, ID_MENU_ATTACHMENTS, TEXT("Attachments"));
         AppendMenu(menu, MF_STRING, ID_MENU_INSERT_MENTION, TEXT("Insert @mention"));
-        AppendMenu(menu, MF_STRING, ID_MENU_OLDER, TEXT("Load older"));
-        AppendMenu(menu, MF_STRING, ID_MENU_NEWER, TEXT("Newer msgs"));
+        AppendMenu(menu, MF_STRING, ID_MENU_OLDER, TEXT("Older messages"));
+        AppendMenu(menu, MF_STRING, ID_MENU_NEWER, TEXT("Newer messages"));
         AppendMenu(menu, MF_STRING, ID_MENU_REFRESH, TEXT("Refresh"));
         AppendMenu(menu, MF_STRING, ID_MENU_TOGGLE_MARKDOWN,
                    UseMarkdown ? TEXT("Markdown: ON") : TEXT("Markdown: OFF"));
@@ -1693,6 +1774,7 @@ static void ForceFullScreenRedraw()
 {
     if (MainWindow == 0 || !IsWindow(MainWindow)) return;
     EnsureTaskbarVisible(MainWindow);
+    ApplyFontsToControls();
     Layout(MainWindow);
     UpdateSoftkeys();
     RedrawWindow(MainWindow, 0, 0,
@@ -1863,7 +1945,7 @@ static void ShowLogin()
 
     UpdateSoftkeys();
     UpdateButtonCursorHighlight(ProxyEdit);
-    SetStatus("TLSP: " + ResolveEffectiveProxy());
+    SetStatus("Proxy: " + ResolveEffectiveProxy());
     if (ProxyEdit) SetFocus(ProxyEdit);
 }
 
@@ -1898,7 +1980,7 @@ static void ShowChat()
     UpdateSendControlsForSelectedChannel();
     UpdateSoftkeys();
     if (!LoggedInUsername.empty())
-        SetStatus("Logged in: " + LoggedInUsername);
+        SetStatus(LoggedInUsername);
     if (GuildList) SetFocus(GuildList);
 }
 
@@ -2163,14 +2245,6 @@ static void PopulateMessageList(bool selectNewest,
     if (listW < 40) listW = 170;
 
     HDC hdc = GetDC(MessageList);
-    HFONT baseFont = (HFONT)GetStockObject(SYSTEM_FONT);
-    LOGFONT lf;
-    ZeroMemory(&lf, sizeof(lf));
-    GetObject(baseFont, sizeof(lf), &lf);
-    lf.lfWeight = FW_BOLD;
-    HFONT boldFont = CreateFontIndirect(&lf);
-    HFONT prevFont = (HFONT)SelectObject(hdc, boldFont);
-
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
     {
@@ -2178,9 +2252,6 @@ static void PopulateMessageList(bool selectNewest,
         int h = MeasureFormattedHeight(hdc, Messages[idx], listW);
         SendMessage(MessageList, LB_SETITEMHEIGHT, (WPARAM)idx, (LPARAM)h);
     }
-
-    SelectObject(hdc, prevFont);
-    DeleteObject(boldFont);
     ReleaseDC(MessageList, hdc);
 
     if (!focusMessageId.empty())
@@ -2739,11 +2810,11 @@ static void HandleAsyncDone(AsyncJobResult* res)
         if (SelectedChannel >= 0 && (size_t)SelectedChannel < Channels.size() &&
             !Channels[SelectedChannel].canSend)
         {
-            SetStatus("Read-only channel (send blocked)");
+            SetStatus("Read-only channel");
         }
         else if (res->focusMessageId.empty())
         {
-            SetStatus("Ready");
+            SetStatus(!LoggedInUsername.empty() ? LoggedInUsername : "Ready");
         }
         delete res;
         return;
@@ -2855,7 +2926,7 @@ static void StartLoadMessages(const std::string& paginationType,
     args->path = path;
     args->selectNewest = selectNewest;
     args->focusMessageId = focusMessageId;
-    LaunchAsync(args, "Msgs...");
+    LaunchAsync(args, "Loading...");
 }
 
 static void SendTypingIndicator()
@@ -2913,7 +2984,7 @@ static void ShowPreferences()
     else if (themeAns == IDNO) ThemeMode = THEME_BLACK;
     else if (themeAns == IDCANCEL) ThemeMode = THEME_SYSTEM;
 
-    RecreateSystemBrushes();
+    RecreateUiResources();
     ForceFullScreenRedraw();
 
     int res = ShowSystemDialog(
@@ -2937,7 +3008,7 @@ static void ShowPreferences()
     const char* tLabel = (ThemeMode == THEME_BLACK) ? "Blk" :
                          (ThemeMode == THEME_DARK) ? "Drk" : "Sys";
     char buf[96];
-    sprintf(buf, "%s | %s | Load=%d",
+    sprintf(buf, "%s | %s | %d msgs",
             tLabel, Use12hTime ? "12h" : "24h", MessageLoadCount);
     SetStatus(buf);
 
@@ -2949,7 +3020,7 @@ static void ShowAbout()
 {
     std::string aboutUtf8 = std::string("Discofi Native ") + DISCOFI_APP_VERSION_A +
                            "\r\nBuilt: " __DATE__ +
-                           "\r\nWM2003SE Smartphone\r\nGPRS / TLSP HTTP mode";
+                           "\r\nWM2003SE Smartphone\r\nProxy HTTP mode";
     try
     {
         TString wideAbout = Utf8ToWide(aboutUtf8);
@@ -3010,7 +3081,7 @@ static void ImportTokenFromFile()
 static std::string FormatApiLoginError(const std::string& rawError)
 {
     if (rawError.empty())
-        return "Unable to reach TLSP proxy or Discord API.";
+        return "Unable to reach proxy or Discord API.";
     if (rawError.find("captcha") != std::string::npos ||
         rawError.find("CAPTCHA") != std::string::npos)
         return "CAPTCHA received from Discord.";
@@ -3094,10 +3165,9 @@ static void StartSendChatMessage(bool asReply)
         std::string blockReason;
         if (!CanSendInCurrentChannel(&blockReason))
         {
-            SetStatus("Blocked: " + blockReason);
+            SetStatus("Locked: " + blockReason);
             TString wideReason(Utf8ToWide(
-                "Sending is disabled in this channel to avoid accidental posts.\r\n" +
-                blockReason));
+                "Sending is disabled in this channel.\r\n" + blockReason));
             ShowSystemDialog(wideReason.c_str(), TEXT("Channel Locked"),
                              MB_OK | MB_ICONEXCLAMATION);
             return;
@@ -3139,7 +3209,7 @@ static void StartEditMessage()
         std::string blockReason;
         if (!CanSendInCurrentChannel(&blockReason))
         {
-            SetStatus("Blocked: " + blockReason);
+            SetStatus("Locked: " + blockReason);
             return;
         }
         if (SelectedMessageIdx < 0 || (size_t)SelectedMessageIdx >= Messages.size())
@@ -3231,15 +3301,15 @@ static void Layout(HWND window)
     if (!InChatView)
     {
         int btnW = (width - margin * 2 - 2) / 2;
-        int y = 2;
-        MoveWindow(ProxyLabel, margin, y, width - margin * 2, 13, TRUE);
-        y += 14;
+        int y = 3;
+        MoveWindow(ProxyLabel, margin, y, width - margin * 2, 12, TRUE);
+        y += 13;
         MoveWindow(ProxyEdit, margin, y, width - margin * 2, 16, TRUE);
         y += 19;
-        MoveWindow(TokenLabel, margin, y, width - margin * 2, 13, TRUE);
-        y += 14;
+        MoveWindow(TokenLabel, margin, y, width - margin * 2, 12, TRUE);
+        y += 13;
         MoveWindow(TokenEdit, margin, y, width - margin * 2, 16, TRUE);
-        y += 19;
+        y += 20;
         MoveWindow(ImportTokenButton, margin, y, btnW, 17, TRUE);
         MoveWindow(LoginButton, margin + btnW + 2, y,
                    width - margin - (margin + btnW + 2), 17, TRUE);
@@ -3250,11 +3320,11 @@ static void Layout(HWND window)
         return;
     }
 
-    int comboH = 16;
-    int statusH = 13;
+    int comboH = 15;
+    int statusH = 12;
     int btnH = 15;
     int editH = 16;
-    int gap = 2;
+    int gap = 1;
 
     int y = 1;
     MoveWindow(GuildList, margin, y, width - margin * 2, comboH, TRUE);
@@ -3267,14 +3337,14 @@ static void Layout(HWND window)
     int bottomBarH = editH + btnH + gap * 2 + 1;
     int msgTop = y;
     int msgH = height - msgTop - bottomBarH;
-    if (msgH < 32) msgH = 32;
+    if (msgH < 36) msgH = 36;
 
     MoveWindow(MessageList, margin, msgTop, width - margin * 2, msgH, TRUE);
 
     int editY = msgTop + msgH + gap;
     MoveWindow(MessageEdit, margin, editY, width - margin * 2, editH, TRUE);
 
-    int rowY = editY + editH + gap;
+    int rowY = editY + editH + gap + 1;
     int quarterW = (width - margin * 2 - gap * 3) / 4;
     MoveWindow(SendButton, margin, rowY, quarterW, btnH, TRUE);
     MoveWindow(ReplyButton, margin + quarterW + gap, rowY, quarterW, btnH, TRUE);
@@ -3301,34 +3371,34 @@ static void CreateControls(HWND window)
     SendReplyPing = saved.sendReplyPing;
     UseMarkdown = saved.useMarkdown;
     MessageLoadCount = saved.messageLoadCount;
-    RecreateSystemBrushes();
+    RecreateUiResources();
 
-    ProxyLabel = AddControl(TEXT("STATIC"), TEXT("TLSP (127.0.0.1:80)"),
+    ProxyLabel = AddControl(TEXT("STATIC"), TEXT("Proxy (127.0.0.1:80)"),
                             SS_LEFT, ID_PROXY_LABEL, window);
     ProxyEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER | ES_AUTOHSCROLL |
                            WS_TABSTOP, ID_PROXY, window);
-    TokenLabel = AddControl(TEXT("STATIC"), TEXT("Token"), SS_LEFT,
+    TokenLabel = AddControl(TEXT("STATIC"), TEXT("User Token"), SS_LEFT,
                             ID_TOKEN_LABEL, window);
     TokenEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER | ES_AUTOHSCROLL |
                            ES_PASSWORD | WS_TABSTOP, ID_TOKEN, window);
-    ImportTokenButton = AddControl(TEXT("BUTTON"), TEXT("File"),
+    ImportTokenButton = AddControl(TEXT("BUTTON"), TEXT("token.txt"),
                                    BS_PUSHBUTTON | WS_TABSTOP,
                                    ID_IMPORT_TOKEN, window);
-    LoginButton = AddControl(TEXT("BUTTON"), TEXT("Login"),
+    LoginButton = AddControl(TEXT("BUTTON"), TEXT("Sign In"),
                            BS_PUSHBUTTON | WS_TABSTOP, ID_LOGIN, window);
     StatusText = AddControl(TEXT("STATIC"), TEXT(""), SS_LEFT, ID_STATUS, window);
     GuildList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
                           WS_VSCROLL | WS_TABSTOP, ID_GUILDS, window);
     ChannelList = AddControl(TEXT("COMBOBOX"), TEXT(""), CBS_DROPDOWNLIST |
                             WS_VSCROLL | WS_TABSTOP, ID_CHANNELS, window);
-    OlderButton = AddControl(TEXT("BUTTON"), TEXT("Load older"),
+    OlderButton = AddControl(TEXT("BUTTON"), TEXT("Older"),
                            BS_PUSHBUTTON | WS_TABSTOP, ID_OLDER, window);
     MessageList = AddControl(TEXT("LISTBOX"), TEXT(""),
                            LBS_NOTIFY | LBS_OWNERDRAWVARIABLE | LBS_NOINTEGRALHEIGHT |
                            WS_VSCROLL | WS_BORDER | WS_TABSTOP, ID_MESSAGES, window);
     MessageEdit = AddControl(TEXT("EDIT"), TEXT(""), WS_BORDER |
                             ES_AUTOHSCROLL | WS_TABSTOP, ID_MESSAGE, window);
-    NewerButton = AddControl(TEXT("BUTTON"), TEXT("New"), BS_PUSHBUTTON,
+    NewerButton = AddControl(TEXT("BUTTON"), TEXT("Newer"), BS_PUSHBUTTON,
                             ID_NEWER, window);
     RefreshButton = AddControl(TEXT("BUTTON"), TEXT("Refresh"), BS_PUSHBUTTON |
                               WS_TABSTOP, ID_REFRESH, window);
@@ -3342,10 +3412,12 @@ static void CreateControls(HWND window)
                            ID_PING, window);
     EditButton = AddControl(TEXT("BUTTON"), TEXT("Edit"), BS_PUSHBUTTON |
                            WS_TABSTOP, ID_EDIT, window);
-    DeleteButton = AddControl(TEXT("BUTTON"), TEXT("Delete"), BS_PUSHBUTTON |
+    DeleteButton = AddControl(TEXT("BUTTON"), TEXT("Del"), BS_PUSHBUTTON |
                              WS_TABSTOP, ID_DELETE, window);
     LogoutButton = AddControl(TEXT("BUTTON"), TEXT("Out"), BS_PUSHBUTTON,
                              ID_LOGOUT, window);
+
+    ApplyFontsToControls();
 
     AttachButtonSubclass(ImportTokenButton);
     AttachButtonSubclass(LoginButton);
@@ -3389,7 +3461,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     {
     case WM_CREATE:
         MainWindow = window;
-        RecreateSystemBrushes();
+        RecreateUiResources();
         HideCloseButton(window);
         EnsureTaskbarVisible(window);
         SetupSmartphoneSoftkeys(window);
@@ -3397,8 +3469,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         catch (const std::string& error)
         {
             CleanupSmartphoneSoftkeys(window);
-            if (WindowBrush != 0) { DeleteObject(WindowBrush); WindowBrush = 0; }
-            if (FaceBrush != 0) { DeleteObject(FaceBrush); FaceBrush = 0; }
+            DestroyUiResources();
             TString errWide(Utf8ToWide(error));
             ShowSystemDialog(errWide.c_str(), TEXT("Discofi"),
                              MB_OK | MB_ICONERROR);
@@ -3414,7 +3485,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         if (wParam == ID_MESSAGES)
         {
             MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lParam;
-            mis->itemHeight = 16;
+            mis->itemHeight = 24;
             return TRUE;
         }
         break;
@@ -3428,7 +3499,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         break;
 
     case WM_SYSCOLORCHANGE:
-        RecreateSystemBrushes();
+        RecreateUiResources();
         ForceFullScreenRedraw();
         return 0;
 
@@ -3515,8 +3586,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
     case WM_DESTROY:
         CloseActiveMenu();
         CleanupSmartphoneSoftkeys(window);
-        if (WindowBrush != 0) { DeleteObject(WindowBrush); WindowBrush = 0; }
-        if (FaceBrush != 0) { DeleteObject(FaceBrush); FaceBrush = 0; }
+        DestroyUiResources();
         PostQuitMessage(0);
         return 0;
     }
