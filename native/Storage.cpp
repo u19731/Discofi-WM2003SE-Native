@@ -91,7 +91,16 @@ static void ApplySettingLine(const std::string& line, AppSettings& s)
     else if (key == "useMarkdown") s.useMarkdown = ParseBool01(val, s.useMarkdown);
     else if (key == "messageLoadCount") s.messageLoadCount = atoi(val.c_str());
     else if (key == "checkUpdateBeforeLogin")
+    {
         s.checkUpdateBeforeLogin = ParseBool01(val, s.checkUpdateBeforeLogin);
+        s.hasCheckUpdateBeforeLogin = true;
+    }
+    else if (key == "dmPollIntervalMinutes")
+    {
+        int mins = atoi(val.c_str());
+        if (mins == 10 || mins == 30)
+            s.dmPollIntervalMinutes = mins;
+    }
 }
 
 namespace Storage
@@ -117,6 +126,8 @@ namespace Storage
         s.useMarkdown = true;
         s.messageLoadCount = 12;
         s.checkUpdateBeforeLogin = false;
+        s.hasCheckUpdateBeforeLogin = false;
+        s.dmPollIntervalMinutes = 0;
 
         std::string raw = ReadSettingFile("settings.cfg");
         size_t start = 0;
@@ -131,17 +142,20 @@ namespace Storage
         if (s.themeMode < 0 || s.themeMode > 2) s.themeMode = 1;
         if (s.messageLoadCount != 12 && s.messageLoadCount != 20)
             s.messageLoadCount = 12;
+        if (s.dmPollIntervalMinutes != 10 && s.dmPollIntervalMinutes != 30)
+            s.dmPollIntervalMinutes = 0;
         return s;
     }
 
     void SaveSettings(const AppSettings& value)
     {
         int normalizedCount = (value.messageLoadCount == 20) ? 20 : 12;
+        int normalizedPoll = (value.dmPollIntervalMinutes == 10) ? 10 : 30;
 
         int clampedTheme = value.themeMode;
         if (clampedTheme < 0 || clampedTheme > 2) clampedTheme = 1;
 
-        char buf[320];
+        char buf[384];
         sprintf(buf,
                 "themeMode=%d\n"
                 "use12hTime=%d\n"
@@ -149,14 +163,16 @@ namespace Storage
                 "sendReplyPing=%d\n"
                 "useMarkdown=%d\n"
                 "messageLoadCount=%d\n"
-                "checkUpdateBeforeLogin=%d\n",
+                "checkUpdateBeforeLogin=%d\n"
+                "dmPollIntervalMinutes=%d\n",
                 clampedTheme,
                 value.use12hTime ? 1 : 0,
                 value.autoSendTyping ? 1 : 0,
                 value.sendReplyPing ? 1 : 0,
                 value.useMarkdown ? 1 : 0,
                 normalizedCount,
-                value.checkUpdateBeforeLogin ? 1 : 0);
+                value.checkUpdateBeforeLogin ? 1 : 0,
+                normalizedPoll);
 
         WriteSettingFile("settings.cfg", std::string(buf));
     }
