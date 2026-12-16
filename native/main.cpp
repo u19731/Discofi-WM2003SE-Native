@@ -392,6 +392,12 @@ static int GetDefaultDmPollIntervalMinutes();
 static bool GetDefaultCheckUpdateBeforeLogin();
 static void ResetDmCheckTimer();
 static void StartCheckNewDmsBackground();
+static std::string ReplaceCommonUtf8EmojisWithAscii(const std::string& input);
+static std::string PrepareEmojiForDevice(const std::string& rawText);
+static std::string JsonString(const JsonValue& object, const char* field,
+                              const std::string& fallback);
+static int JsonInt(const JsonValue& object, const char* field, int fallback);
+static std::string BuildDmChannelName(const JsonValue& item);
 
 static DetectedOsInfo DetectDeviceOsInfo()
 {
@@ -3705,6 +3711,9 @@ static void SendTypingIndicator()
 static void PersistCurrentSettings()
 {
     AppSettings s;
+    s.checkUpdateBeforeLogin = CheckUpdateBeforeLogin;
+    s.hasCheckUpdateBeforeLogin = true;
+    s.dmPollIntervalMinutes = (DmPollIntervalMinutes == 10) ? 10 : 30;
     s.themeMode = ThemeMode;
     s.use12hTime = Use12hTime;
     s.autoSendTyping = AutoSendTyping;
@@ -4216,6 +4225,12 @@ static void AttachButtonSubclass(HWND btn)
 static void CreateControls(HWND window)
 {
     AppSettings saved = Storage::LoadSettings();
+    CheckUpdateBeforeLogin = saved.hasCheckUpdateBeforeLogin
+        ? saved.checkUpdateBeforeLogin
+        : GetDefaultCheckUpdateBeforeLogin();
+    DmPollIntervalMinutes = (saved.dmPollIntervalMinutes == 10 || saved.dmPollIntervalMinutes == 30)
+        ? saved.dmPollIntervalMinutes
+        : GetDefaultDmPollIntervalMinutes();
     ThemeMode = saved.themeMode;
     Use12hTime = saved.use12hTime;
     AutoSendTyping = saved.autoSendTyping;
