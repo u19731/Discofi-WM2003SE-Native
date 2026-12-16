@@ -12,6 +12,8 @@ struct AppSettings
     bool useMarkdown;
     int messageLoadCount;
     bool checkUpdateBeforeLogin;
+    bool hasCheckUpdateBeforeLogin;
+    int dmPollIntervalMinutes; // 10 or 30 minutes (0 = use OS default)
 };
 
 namespace Storage
