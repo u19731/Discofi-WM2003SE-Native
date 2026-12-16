@@ -4212,6 +4212,20 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
 {
     AppInstance = instance;
+
+    HANDLE hInstanceMutex = CreateMutex(0, FALSE, TEXT("DiscofiNativeSingleInstanceMutex"));
+    if (hInstanceMutex != 0 && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        HWND existing = FindWindow(WindowClassName, 0);
+        if (existing != 0 && IsWindow(existing))
+        {
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow((HWND)(((DWORD)existing) | 0x01));
+        }
+        CloseHandle(hInstanceMutex);
+        return 0;
+    }
+
     WNDCLASS windowClass;
     ZeroMemory(&windowClass, sizeof(windowClass));
     windowClass.style = CS_HREDRAW | CS_VREDRAW;
@@ -4221,7 +4235,10 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
     windowClass.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     windowClass.lpszClassName = WindowClassName;
     if (!RegisterClass(&windowClass))
+    {
+        if (hInstanceMutex != 0) CloseHandle(hInstanceMutex);
         return 1;
+    }
 
     RECT workArea;
     if (!SystemParametersInfo(SPI_GETWORKAREA, 0, &workArea, 0))
@@ -4240,7 +4257,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
     HWND window = CreateWindow(WindowClassName, TEXT("Discofi Native"),
                                WS_VISIBLE,
                                x, y, width, height, 0, 0, instance, 0);
-    if (window == 0) return 1;
+    if (window == 0)
+    {
+        if (hInstanceMutex != 0) CloseHandle(hInstanceMutex);
+        return 1;
+    }
     ShowWindow(window, showCommand);
     UpdateWindow(window);
 
@@ -4250,5 +4271,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPTSTR, int showCommand)
         TranslateMessage(&message);
         DispatchMessage(&message);
     }
+
+    if (hInstanceMutex != 0)
+        CloseHandle(hInstanceMutex);
     return (int)message.wParam;
 }
