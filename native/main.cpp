@@ -1056,7 +1056,7 @@ static std::string FormatNotificationText(const Message& msg)
         }
     }
 
-    std::string snippet = msg.content;
+    std::string snippet = PrepareEmojiForDevice(msg.content);
     if (snippet.empty() && !msg.attachments.empty())
         snippet = "[Attachment: " + msg.attachments[0].filename + "]";
     if (snippet.size() > 90)
@@ -1452,6 +1452,58 @@ static std::string FormatDisplayBody(const Message& msg)
     if (out.empty())
         out = "(no text)";
     return out;
+}
+
+static std::string ReplaceCommonUtf8EmojisWithAscii(const std::string& input)
+{
+    struct EmojiMap { const char* utf8; const char* ascii; };
+    static const EmojiMap kMap[] = {
+        { "\xF0\x9F\x98\x80", ":D" },   // 😀
+        { "\xF0\x9F\x98\x81", ":D" },   // 😁
+        { "\xF0\x9F\x98\x82", "LOL" },  // 😂
+        { "\xF0\x9F\x98\x83", ":D" },   // 😃
+        { "\xF0\x9F\x98\x84", ":D" },   // 😄
+        { "\xF0\x9F\x98\x89", ";)" },   // 😉
+        { "\xF0\x9F\x98\x8A", ":)" },   // 😊
+        { "\xF0\x9F\x98\x8D", "<3" },   // 😍
+        { "\xF0\x9F\x98\x92", ":/" },   // 😒
+        { "\xF0\x9F\x98\x94", ":/" },   // 😔
+        { "\xF0\x9F\x98\x98", ":*" },   // 😘
+        { "\xF0\x9F\x98\x9B", ":P" },   // 😛
+        { "\xF0\x9F\x98\x9C", ";P" },   // 😜
+        { "\xF0\x9F\x98\xA2", ":'(" },  // 😢
+        { "\xF0\x9F\x98\xAD", "T_T" },  // 😭
+        { "\xF0\x9F\x98\xA0", ">:(" },  // 😠
+        { "\xF0\x9F\x91\x8D", "(y)" },  // 👍
+        { "\xF0\x9F\x91\x8E", "(n)" },  // 👎
+        { "\xF0\x9F\x94\xA5", "[FIRE]" }, // 🔥
+        { "\xE2\x9D\xA4\xEF\xB8\x8F", "<3" }, // ❤️
+        { "\xE2\x9D\xA4", "<3" },       // ❤
+        { "\xF0\x9F\x92\x94", "</3" },  // 💔
+        { "\xE2\x9C\x85", "[OK]" },     // ✅
+        { "\xE2\x9D\x8C", "[X]" }       // ❌
+    };
+
+    std::string out = input;
+    size_t count = sizeof(kMap) / sizeof(kMap[0]);
+    for (size_t i = 0; i < count; ++i)
+    {
+        std::string needle(kMap[i].utf8);
+        size_t pos = 0;
+        while ((pos = out.find(needle, pos)) != std::string::npos)
+        {
+            out.replace(pos, needle.size(), kMap[i].ascii);
+            pos += strlen(kMap[i].ascii);
+        }
+    }
+    return out;
+}
+
+static std::string PrepareEmojiForDevice(const std::string& rawText)
+{
+    if (IsWm5OrLater())
+        return rawText;
+    return ReplaceCommonUtf8EmojisWithAscii(rawText);
 }
 
 static std::string BuildMessageListLine(const Message& msg)
@@ -2728,7 +2780,7 @@ static void PopulateMessageList(bool selectNewest,
     size_t idx = 0;
     for (idx = 0; idx < Messages.size(); ++idx)
     {
-        std::string line = BuildMessageListLine(Messages[idx]);
+        std::string line = PrepareEmojiForDevice(BuildMessageListLine(Messages[idx]));
         TString wideLine;
         try { wideLine = Utf8ToWide(line); }
         catch (const std::string&) { wideLine = TEXT("(message)"); }
