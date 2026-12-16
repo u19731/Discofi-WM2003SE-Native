@@ -1907,6 +1907,12 @@ static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg,
     {
         if (InterceptSoftkey(wParam))
             return 0;
+        if (wParam == VK_ESCAPE)
+        {
+            SendMessage(hwnd, WM_KEYDOWN, VK_BACK, lParam);
+            SendMessage(hwnd, WM_KEYUP, VK_BACK, lParam);
+            return 0;
+        }
         if (wParam == VK_BACK)
         {
             if (hwnd == ProxyEdit && OrigProxyEditProc)
@@ -2169,6 +2175,16 @@ static bool HandleSmartphoneKeyDown(WPARAM key)
     {
         if (IsEditControl(focused))
             return false;
+        return true;
+    }
+
+    if (key == VK_ESCAPE)
+    {
+        if (IsEditControl(focused))
+        {
+            SendMessage(focused, WM_KEYDOWN, VK_BACK, 0);
+            SendMessage(focused, WM_KEYUP, VK_BACK, 0);
+        }
         return true;
     }
 
