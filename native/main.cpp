@@ -70,6 +70,8 @@ type_info::~type_info() {}
 #endif
 
 #define WM_ASYNC_DONE (WM_APP + 1)
+#define WM_DM_CHECK_DONE (WM_APP + 2)
+#define ID_TIMER_DM_CHECK 501
 
 #include "DiscordApi.hpp"
 #include "Storage.hpp"
@@ -308,6 +310,8 @@ static int MessageLoadCount = 12;
 static bool AutoSendTyping = true;
 static bool CheckUpdateBeforeLogin = false;
 static bool PendingLoginAfterUpdateCheck = false;
+static int DmPollIntervalMinutes = 30;
+static std::string LastSeenDmMessageId;
 
 static DWORD LastTypingTick = 0;
 static bool NetBusy = false;
@@ -383,6 +387,11 @@ static void OnChannelSelectionChanged();
 static TString Utf8ToWide(const std::string& input);
 static std::string WideToUtf8(const TString& input);
 static std::string BuildMessageListLine(const Message& msg);
+static bool IsWm5OrLater();
+static int GetDefaultDmPollIntervalMinutes();
+static bool GetDefaultCheckUpdateBeforeLogin();
+static void ResetDmCheckTimer();
+static void StartCheckNewDmsBackground();
 
 static DetectedOsInfo DetectDeviceOsInfo()
 {
@@ -459,6 +468,21 @@ static DetectedOsInfo DetectDeviceOsInfo()
     }
 
     return info;
+}
+
+static bool IsWm5OrLater()
+{
+    return DetectDeviceOsInfo().isWm5OrLater;
+}
+
+static int GetDefaultDmPollIntervalMinutes()
+{
+    return IsWm5OrLater() ? 10 : 30;
+}
+
+static bool GetDefaultCheckUpdateBeforeLogin()
+{
+    return IsWm5OrLater();
 }
 
 static COLORREF GetBgColor()
@@ -1082,6 +1106,145 @@ static void TriggerMessageNotification(const Message& msg)
         }
     }
     catch (const std::string&) {}
+}
+
+static void ResetDmCheckTimer()
+{
+    if (MainWindow == 0 || !IsWindow(MainWindow)) return;
+    KillTimer(MainWindow, ID_TIMER_DM_CHECK);
+    int mins = (DmPollIntervalMinutes == 10) ? 10 : 30;
+    DWORD intervalMs = (DWORD)mins * 60UL * 1000UL;
+    SetTimer(MainWindow, ID_TIMER_DM_CHECK, intervalMs, 0);
+}
+
+struct DmCheckArgs
+{
+    std::string proxy;
+    std::string token;
+    std::string currentUserId;
+    std::string previousLatestDmId;
+};
+
+struct DmCheckResult
+{
+    bool ok;
+    bool hasNewDm;
+    std::string latestDmId;
+    std::string authorName;
+    std::string channelName;
+    std::string preview;
+};
+
+static DWORD WINAPI DmCheckWorkerProc(LPVOID param)
+{
+    DmCheckArgs* args = (DmCheckArgs*)param;
+    DmCheckResult* res = new DmCheckResult();
+    res->ok = false;
+    res->hasNewDm = false;
+
+    try
+    {
+        DiscordApi api(args->proxy, args->token);
+        JsonValue dmChannels = api.Get("/users/@me/channels");
+
+        std::string newestMsgId;
+        std::string newestChannelId;
+        std::string newestChannelName = "DM";
+
+        int i = 0;
+        for (i = 0; i < dmChannels.Count(); ++i)
+        {
+            const JsonValue& ch = dmChannels.At(i);
+            std::string lastId = JsonString(ch, "last_message_id", "");
+            if (lastId.empty()) continue;
+            if (newestMsgId.empty() ||
+                ParseSnowflake(lastId) > ParseSnowflake(newestMsgId))
+            {
+                newestMsgId = lastId;
+                newestChannelId = JsonString(ch, "id", "");
+                newestChannelName = BuildDmChannelName(ch);
+            }
+        }
+
+        res->latestDmId = newestMsgId;
+        res->ok = true;
+
+        if (!newestMsgId.empty() && !newestChannelId.empty() &&
+            newestMsgId != args->previousLatestDmId)
+        {
+            JsonValue msgs = api.Get(
+                std::string("/channels/") + newestChannelId + "/messages?limit=1");
+            if (msgs.Count() > 0)
+            {
+                const JsonValue& m = msgs.At(0);
+                const JsonValue& author = m.Get("author");
+                std::string authorId = JsonString(author, "id", "");
+                std::string authorName = JsonString(author, "global_name", "");
+                if (authorName.empty())
+                    authorName = JsonString(author, "username", "User");
+
+                if (args->currentUserId.empty() || authorId != args->currentUserId)
+                {
+                    res->hasNewDm = true;
+                    res->authorName = authorName;
+                    res->channelName = newestChannelName;
+                    res->preview = JsonString(m, "content", "");
+                }
+            }
+        }
+    }
+    catch (...)
+    {
+        res->ok = false;
+    }
+
+    delete args;
+    if (MainWindow != 0 && IsWindow(MainWindow))
+        PostMessage(MainWindow, WM_DM_CHECK_DONE, 0, (LPARAM)res);
+    else
+        delete res;
+    return 0;
+}
+
+static void StartCheckNewDmsBackground()
+{
+    if (CurrentToken.empty() || NetBusy) return;
+
+    DmCheckArgs* args = new DmCheckArgs();
+    args->proxy = ResolveEffectiveProxy();
+    args->token = CurrentToken;
+    args->currentUserId = CurrentUserId;
+    args->previousLatestDmId = LastSeenDmMessageId;
+
+    HANDLE hThread = CreateThread(0, 0, DmCheckWorkerProc, args, 0, 0);
+    if (hThread == 0)
+        delete args;
+    else
+        CloseHandle(hThread);
+}
+
+static void HandleDmCheckDone(DmCheckResult* res)
+{
+    if (res == 0) return;
+    if (res->ok && !res->latestDmId.empty())
+    {
+        bool firstBaseline = LastSeenDmMessageId.empty();
+        LastSeenDmMessageId = res->latestDmId;
+
+        if (!firstBaseline && res->hasNewDm)
+        {
+            PlayAlertSound();
+            std::string snip = PrepareEmojiForDevice(res->preview);
+            if (snip.size() > 60)
+                snip = snip.substr(0, 57) + "...";
+            std::string note = "New DM from " + res->authorName +
+                               " (" + res->channelName + ")";
+            if (!snip.empty())
+                note += ": " + snip;
+            SetStatus(note);
+        }
+    }
+    delete res;
 }
 
 static std::string ToLowerAscii(const std::string& s)
@@ -3599,16 +3762,27 @@ static void ShowPreferences()
         MB_YESNO | MB_ICONQUESTION);
     AutoSendTyping = (res == IDYES);
 
+    UINT dmDefBtn = IsWm5OrLater() ? MB_DEFBUTTON1 : MB_DEFBUTTON2;
+    res = ShowSystemDialog(
+        TEXT("New DM check interval:\r\nYes = Every 10 min, No = Every 30 min"),
+        TEXT("DM Check Interval"),
+        MB_YESNO | dmDefBtn | MB_ICONQUESTION);
+    DmPollIntervalMinutes = (res == IDYES) ? 10 : 30;
+    ResetDmCheckTimer();
+
     res = ShowSystemDialog(
         TEXT("Messages to load per page:\r\nYes = 20, No = 12"),
         TEXT("Message Count"),
         MB_YESNO | MB_ICONQUESTION);
     MessageLoadCount = (res == IDYES) ? 20 : 12;
 
+    UINT updDefBtn = IsWm5OrLater() ? MB_DEFBUTTON1 : MB_DEFBUTTON2;
     res = ShowSystemDialog(
-        TEXT("Check for updates before signing in?\r\n(Default: No)"),
+        IsWm5OrLater()
+            ? TEXT("Check for updates before signing in?\r\n(Default: Yes)")
+            : TEXT("Check for updates before signing in?\r\n(Default: No)"),
         TEXT("Login Updates"),
-        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+        MB_YESNO | updDefBtn | MB_ICONQUESTION);
     CheckUpdateBeforeLogin = (res == IDYES);
 
     PersistCurrentSettings();
@@ -3743,6 +3917,9 @@ static void ContinueLogin()
         Storage::SaveToken(CurrentToken);
         PersistCurrentSettings();
         ShowChat();
+        LastSeenDmMessageId.erase();
+        ResetDmCheckTimer();
+        StartCheckNewDmsBackground();
         StartLoadGuilds();
     }
     catch (const std::string& error)
@@ -3923,6 +4100,7 @@ static void Logout()
         CurrentUserId = "";
         LoggedInUsername = "";
         LastSeenMessageId.erase();
+        KillTimer(MainWindow, ID_TIMER_DM_CHECK);
         HistoryPageOffset = 0;
         Messages.clear();
         RowToMessageIndex.clear();
@@ -4044,6 +4222,7 @@ static void CreateControls(HWND window)
     SendReplyPing = saved.sendReplyPing;
     UseMarkdown = saved.useMarkdown;
     MessageLoadCount = (saved.messageLoadCount == 20) ? 20 : 12;
+    DmPollIntervalMinutes = GetDefaultDmPollIntervalMinutes();
     CheckUpdateBeforeLogin = saved.checkUpdateBeforeLogin;
     RecreateUiResources();
 
@@ -4151,6 +4330,18 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
 
     case WM_ASYNC_DONE:
         HandleAsyncDone((AsyncJobResult*)lParam);
+        return 0;
+
+    case WM_TIMER:
+      if (wParam == ID_TIMER_DM_CHECK)
+      {
+          StartCheckNewDmsBackground();
+          return 0;
+      }
+      break;
+
+    case WM_DM_CHECK_DONE:
+        HandleDmCheckDone((DmCheckResult*)lParam);
         return 0;
 
     case WM_DRAWITEM:
@@ -4268,6 +4459,7 @@ static LRESULT CALLBACK WindowProcedure(HWND window, UINT message,
         return 0;
 
     case WM_DESTROY:
+        KillTimer(window, ID_TIMER_DM_CHECK);
         CloseActiveMenu();
         CleanupSmartphoneSoftkeys(window);
         DestroyUiResources();
